@@ -620,6 +620,23 @@ impl Database {
 
         rows.collect()
     }
+
+    pub fn update_recommendation_enrichment(
+        &self,
+        id: i64,
+        cover_url: Option<&str>,
+        match_url: Option<&str>,
+    ) -> Result<bool, rusqlite::Error> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let rows = conn.execute(
+            "UPDATE recommendations
+             SET cover_url = COALESCE(?2, cover_url),
+                 match_url = COALESCE(?3, match_url)
+             WHERE id = ?1",
+            params![id, cover_url, match_url],
+        )?;
+        Ok(rows > 0)
+    }
 }
 
 fn map_track_row(row: &rusqlite::Row<'_>) -> Result<Track, rusqlite::Error> {

@@ -2,6 +2,7 @@ import {
   addTrackToPlaylist,
   createPlaylist,
   deletePlaylist,
+  exportAiPrompt,
   getAppStatus,
   getCoverUrl,
   getLibraryTracks,
@@ -9,16 +10,21 @@ import {
   getPlaylistTracks,
   getPlaylists,
   getRecommendations,
+  importAiRecommendations,
+  importAiRecommendationsFile,
   importCsvPlaylist,
   onLibraryUpdated,
   onPlayerError,
   onPlayerState,
+  onRecommendationsUpdated,
   onTrackEnded,
   onTrackStatsUpdated,
   openExternalUrl,
   pausePlayback,
+  pickAiJsonFile,
   pickCsvFile,
   pickMusicFolder,
+  pickSavePromptFile,
   playTrack,
   refreshRecommendations,
   removeTrack,
@@ -26,11 +32,13 @@ import {
   renamePlaylist,
   resolveUnknownTracks,
   resumePlayback,
+  saveAiPromptFile,
   scanFolder,
   seekPlayback,
   setVolume,
   stopPlayback,
 } from "./api";
+import { formatArtistDisplay, getLang, t, toggleLang } from "./i18n";
 import type {
   AppStatus,
   PlayerState,
@@ -66,6 +74,13 @@ interface UiState {
   player: PlayerState;
   playbackContext: PlaybackContext;
   isSeeking: boolean;
+  lastNonZeroVolume: number;
+  aiModal: "export" | "import" | null;
+  aiPromptText: string;
+  aiPromptCount: number;
+  aiImportText: string;
+  aiEnrichCovers: boolean;
+  isAiBusy: boolean;
 }
 
 const state: UiState = {
@@ -96,7 +111,32 @@ const state: UiState = {
   },
   playbackContext: { kind: "library" },
   isSeeking: false,
+  lastNonZeroVolume: 0.85,
+  aiModal: null,
+  aiPromptText: "",
+  aiPromptCount: 20,
+  aiImportText: "",
+  aiEnrichCovers: true,
+  isAiBusy: false,
 };
+
+let aiPromptDebounceTimer: number | null = null;
+let aiPromptRequestSeq = 0;
+
+const ICON_PREV = `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6 5h2v14H6V5zm3.5 7 9.5 6.5V5.5L9.5 12z"/></svg>`;
+const ICON_PLAY = `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.14v13.72a.75.75 0 0 0 1.14.64l11.1-6.86a.75.75 0 0 0 0-1.28L9.14 4.5A.75.75 0 0 0 8 5.14z"/></svg>`;
+const ICON_PAUSE = `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 5a1 1 0 0 1 1-1h2.5a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H8a1 1 0 0 1-1-1V5zm5.5 0a1 1 0 0 1 1-1H16a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-2.5a1 1 0 0 1-1-1V5z"/></svg>`;
+const ICON_NEXT = `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M16 5h2v14h-2V5zM5 5.5v13L14.5 12 5 5.5z"/></svg>`;
+
+function renderVolumeIcon(volume: number): string {
+  if (volume <= 0.001) {
+    return `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6 9H3v6h3l5 4V5z"/><path d="m22 9-6 6"/><path d="m16 9 6 6"/></svg>`;
+  }
+  if (volume < 0.5) {
+    return `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6 9H3v6h3l5 4V5z"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>`;
+  }
+  return `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6 9H3v6h3l5 4V5z"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>`;
+}
 
 function escapeHtml(value: string): string {
   return value
@@ -172,11 +212,19 @@ function buildShell(): void {
           </svg>
           <h1>Sonora</h1>
         </div>
-        <nav class="tabs" aria-label="Разделы">
-          <button class="tab-btn active" data-tab="library">Библиотека</button>
-          <button class="tab-btn" data-tab="playlists">Плейлисты</button>
-          <button class="tab-btn" data-tab="recommendations">Рекомендации</button>
-        </nav>
+        <div class="topbar-right">
+          <nav class="tabs" aria-label="${escapeHtml(t("tabs.ariaLabel"))}">
+            <button class="tab-btn active" data-tab="library">${escapeHtml(t("tabs.library"))}</button>
+            <button class="tab-btn" data-tab="playlists">${escapeHtml(t("tabs.playlists"))}</button>
+            <button class="tab-btn" data-tab="recommendations">${escapeHtml(t("tabs.recommendations"))}</button>
+          </nav>
+          <span class="topbar-divider" aria-hidden="true"></span>
+          <button id="lang-toggle-btn" class="lang-toggle" type="button" title="${escapeHtml(t("lang.toggleTooltip"))}">
+            <span class="lang-opt" data-lang="ru">RU</span>
+            <span class="lang-sep">/</span>
+            <span class="lang-opt" data-lang="en">EN</span>
+          </button>
+        </div>
       </header>
       <div id="notice-host"></div>
       <main id="content" class="content"></main>
@@ -184,19 +232,18 @@ function buildShell(): void {
         <div id="player-track-info" class="player-track-info">
           <div class="player-cover-placeholder" aria-hidden="true">♪</div>
           <div class="player-meta">
-            <div class="player-title">Ничего не воспроизводится</div>
-            <div class="player-artist">Выберите трек из библиотеки</div>
+            <div class="player-title">${escapeHtml(t("player.nothingPlaying"))}</div>
+            <div class="player-artist">${escapeHtml(t("player.selectTrack"))}</div>
           </div>
         </div>
         <div class="player-center">
           <div class="player-controls">
-            <button id="prev-btn" class="btn-ctrl" title="Предыдущий трек">⏮</button>
-            <button id="play-pause-btn" class="btn-ctrl primary" title="Воспроизвести / Пауза">▶</button>
-            <button id="next-btn" class="btn-ctrl" title="Следующий трек">⏭</button>
-            <button id="stop-btn" class="btn-ctrl" title="Стоп">⏹</button>
+            <button id="prev-btn" class="btn-ctrl" title="${escapeHtml(t("player.prev"))}" aria-label="${escapeHtml(t("player.prev"))}">${ICON_PREV}</button>
+            <button id="play-pause-btn" class="btn-ctrl primary" title="${escapeHtml(t("player.play"))}" aria-label="${escapeHtml(t("player.play"))}">${ICON_PLAY}</button>
+            <button id="next-btn" class="btn-ctrl" title="${escapeHtml(t("player.next"))}" aria-label="${escapeHtml(t("player.next"))}">${ICON_NEXT}</button>
           </div>
           <div class="player-seek-row">
-            <span id="player-pos" class="time-label">0:00</span>
+            <span id="player-pos" class="time-label left">0:00</span>
             <input
               id="seek-slider"
               class="range-slider seek"
@@ -206,11 +253,11 @@ function buildShell(): void {
               step="0.5"
               value="0"
             />
-            <span id="player-dur" class="time-label">0:00</span>
+            <span id="player-dur" class="time-label right">0:00</span>
           </div>
         </div>
         <div class="player-volume">
-          <span aria-hidden="true">🔊</span>
+          <button id="volume-mute-btn" class="btn-ctrl volume-btn" title="${escapeHtml(t("player.muteTooltip", { pct: 85 }))}" aria-label="${escapeHtml(t("player.volumeAria"))}">${renderVolumeIcon(0.85)}</button>
           <input
             id="volume-slider"
             class="range-slider volume"
@@ -219,10 +266,11 @@ function buildShell(): void {
             max="1"
             step="0.01"
             value="0.85"
+            title="${escapeHtml(t("player.volumeTooltip", { pct: 85 }))}"
           />
-          <span id="volume-pct" class="volume-pct">85%</span>
         </div>
       </footer>
+      <div id="modal-host"></div>
     </div>
   `;
 
@@ -235,6 +283,10 @@ function buildShell(): void {
     });
   });
 
+  document.getElementById("lang-toggle-btn")?.addEventListener("click", () => {
+    handleLanguageToggle();
+  });
+
   document.getElementById("prev-btn")?.addEventListener("click", () => {
     void playAdjacentTrack(-1);
   });
@@ -243,11 +295,6 @@ function buildShell(): void {
   });
   document.getElementById("play-pause-btn")?.addEventListener("click", () => {
     void togglePlayPause();
-  });
-  document.getElementById("stop-btn")?.addEventListener("click", () => {
-    void stopPlayback().catch((e) =>
-      showNotice(`Ошибка остановки: ${String(e)}`, "error"),
-    );
   });
 
   const seekSlider = document.getElementById("seek-slider") as HTMLInputElement;
@@ -266,7 +313,7 @@ function buildShell(): void {
     const target = Number(seekSlider.value);
     state.isSeeking = false;
     void seekPlayback(target).catch((e) =>
-      showNotice(`Ошибка перемотки: ${String(e)}`, "error"),
+      showNotice(t("notice.seekError", { err: String(e) }), "error"),
     );
   });
   window.addEventListener("pointerup", () => {
@@ -284,6 +331,15 @@ function buildShell(): void {
   });
   window.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") {
+      if (state.aiModal !== null) {
+        if (aiPromptDebounceTimer !== null) {
+          window.clearTimeout(aiPromptDebounceTimer);
+          aiPromptDebounceTimer = null;
+        }
+        state.aiModal = null;
+        renderAiModal();
+        return;
+      }
       if (state.openPlaylistMenuTrackId !== null) {
         state.openPlaylistMenuTrackId = null;
         if (state.activeTab === "library") {
@@ -302,37 +358,117 @@ function buildShell(): void {
   });
 
   const volumeSlider = document.getElementById("volume-slider") as HTMLInputElement;
+  const volumeMuteBtn = document.getElementById("volume-mute-btn") as HTMLButtonElement | null;
   volumeSlider.style.setProperty("--progress", "85%");
+  const applyVolumeUi = (vol: number): void => {
+    const pct = Math.round(vol * 100);
+    volumeSlider.value = String(vol);
+    volumeSlider.style.setProperty("--progress", `${pct}%`);
+    volumeSlider.title = t("player.volumeTooltip", { pct });
+    if (volumeMuteBtn) {
+      volumeMuteBtn.innerHTML = renderVolumeIcon(vol);
+      volumeMuteBtn.title =
+        vol <= 0.001
+          ? t("player.unmuteTooltip")
+          : t("player.muteTooltip", { pct });
+      volumeMuteBtn.setAttribute("aria-label", t("player.volumeAria"));
+    }
+  };
   volumeSlider.addEventListener("input", () => {
     const vol = Number(volumeSlider.value);
     state.player.volume = vol;
-    volumeSlider.style.setProperty("--progress", `${Math.round(vol * 100)}%`);
-    const pctEl = document.getElementById("volume-pct");
-    if (pctEl) pctEl.textContent = `${Math.round(vol * 100)}%`;
+    if (vol > 0.001) {
+      state.lastNonZeroVolume = vol;
+    }
+    applyVolumeUi(vol);
     void setVolume(vol).catch((e) =>
-      showNotice(`Ошибка громкости: ${String(e)}`, "error"),
+      showNotice(t("notice.volumeError", { err: String(e) }), "error"),
+    );
+  });
+  volumeMuteBtn?.addEventListener("click", () => {
+    const nextVol =
+      state.player.volume <= 0.001
+        ? state.lastNonZeroVolume > 0.001
+          ? state.lastNonZeroVolume
+          : 0.5
+        : 0;
+    state.player.volume = nextVol;
+    if (nextVol > 0.001) {
+      state.lastNonZeroVolume = nextVol;
+    }
+    applyVolumeUi(nextVol);
+    void setVolume(nextVol).catch((e) =>
+      showNotice(t("notice.volumeError", { err: String(e) }), "error"),
     );
   });
 }
 
-function renderStatusFootnote(): string {
-  const count = state.status?.tracks_count ?? state.tracks.length;
-  const source = state.status?.recommendation_source ?? "ListenBrainz + MusicBrainz";
-  const logHint = state.status?.log_path
-    ? `Лог: ${state.status.log_path}`
-    : "";
-  return `
-    <div class="status-footnote" title="${escapeHtml(logHint)}">
-      <span>БД: ${count} треков · ${escapeHtml(source)}</span>
-      <span>${state.status?.log_path ? "Лог: app_log.txt" : ""}</span>
-    </div>
-  `;
+function handleLanguageToggle(): void {
+  const contentEl = document.getElementById("content");
+  const prevContentScroll = contentEl?.scrollTop ?? 0;
+  const detailPanelEl = document.querySelector<HTMLElement>(".rec-detail-panel");
+  const prevDetailScroll = detailPanelEl?.scrollTop ?? 0;
+
+  toggleLang();
+
+  renderHeader();
+  renderNotice();
+  renderActiveTab();
+  updatePlayerBar();
+
+  const prevBtn = document.getElementById("prev-btn");
+  if (prevBtn) {
+    prevBtn.title = t("player.prev");
+    prevBtn.setAttribute("aria-label", t("player.prev"));
+  }
+  const nextBtn = document.getElementById("next-btn");
+  if (nextBtn) {
+    nextBtn.title = t("player.next");
+    nextBtn.setAttribute("aria-label", t("player.next"));
+  }
+
+  if (contentEl) {
+    contentEl.scrollTop = prevContentScroll;
+  }
+  const nextDetailPanelEl = document.querySelector<HTMLElement>(".rec-detail-panel");
+  if (nextDetailPanelEl) {
+    nextDetailPanelEl.scrollTop = prevDetailScroll;
+  }
+
+  if (state.aiModal !== null) {
+    renderAiModal();
+    if (state.aiModal === "export") {
+      void refreshAiPromptPreviewOnly(state.aiPromptCount);
+    }
+  }
 }
 
 function renderHeader(): void {
+  const nav = document.querySelector(".tabs");
+  if (nav) {
+    nav.setAttribute("aria-label", t("tabs.ariaLabel"));
+  }
+  const labels: Record<TabId, string> = {
+    library: t("tabs.library"),
+    playlists: t("tabs.playlists"),
+    recommendations: t("tabs.recommendations"),
+  };
   document.querySelectorAll<HTMLButtonElement>(".tab-btn[data-tab]").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.tab === state.activeTab);
+    const tab = btn.dataset.tab as TabId;
+    btn.classList.toggle("active", tab === state.activeTab);
+    if (labels[tab]) {
+      btn.textContent = labels[tab];
+    }
   });
+
+  const lang = getLang();
+  const langBtn = document.getElementById("lang-toggle-btn");
+  if (langBtn) {
+    langBtn.title = t("lang.toggleTooltip");
+    langBtn.querySelectorAll<HTMLElement>(".lang-opt[data-lang]").forEach((opt) => {
+      opt.classList.toggle("active", opt.dataset.lang === lang);
+    });
+  }
 }
 
 function renderNotice(): void {
@@ -347,7 +483,7 @@ function renderNotice(): void {
   host.innerHTML = `
     <div class="notice ${state.notice.kind}">
       <span>${escapeHtml(state.notice.text)}</span>
-      <button id="notice-close-btn" class="notice-close" aria-label="Закрыть">×</button>
+      <button id="notice-close-btn" class="notice-close" aria-label="${escapeHtml(t("common.close"))}">×</button>
     </div>
   `;
   document.getElementById("notice-close-btn")?.addEventListener("click", () => {
@@ -388,7 +524,7 @@ function renderLibraryTab(): void {
   const resolveBtnHtml =
     unknownCount > 0
       ? `<button id="resolve-tags-btn" class="btn-secondary" ${state.isResolvingTags ? "disabled" : ""}>
-           ${state.isResolvingTags ? "Распознавание…" : `Распознать теги (${unknownCount})`}
+           ${state.isResolvingTags ? escapeHtml(t("library.resolving")) : escapeHtml(t("library.resolveTags", { count: unknownCount }))}
          </button>`
       : "";
 
@@ -399,14 +535,14 @@ function renderLibraryTab(): void {
           id="search-input"
           class="text-input search-input"
           type="search"
-          placeholder="Поиск по названию, артисту, альбому…"
+          placeholder="${escapeHtml(t("library.searchPlaceholder"))}"
           value="${escapeHtml(state.searchQuery)}"
         />
       </div>
       <div class="toolbar-group">
         ${resolveBtnHtml}
         <button id="add-folder-btn" class="btn-primary" ${state.isScanning ? "disabled" : ""}>
-          ${state.isScanning ? "Сканирование…" : "+ Добавить папку"}
+          ${state.isScanning ? escapeHtml(t("library.scanning")) : escapeHtml(t("library.addFolder"))}
         </button>
       </div>
     </div>
@@ -416,21 +552,18 @@ function renderLibraryTab(): void {
   if (state.tracks.length === 0) {
     bodyHtml = `
       <section class="empty-state">
-        <h2>Библиотека пуста</h2>
-        <p>
-          Добавьте папку с локальными аудиофайлами (MP3, FLAC, OGG, WAV), чтобы
-          считать теги, обложки и начать слушать музыку.
-        </p>
+        <h2>${escapeHtml(t("library.emptyTitle"))}</h2>
+        <p>${escapeHtml(t("library.emptyDesc"))}</p>
         <button id="empty-add-folder-btn" class="btn-primary" ${state.isScanning ? "disabled" : ""}>
-          + Добавить папку
+          ${escapeHtml(t("library.addFolder"))}
         </button>
       </section>
     `;
   } else if (filtered.length === 0) {
     bodyHtml = `
       <section class="empty-state">
-        <h2>Ничего не найдено</h2>
-        <p>По запросу «${escapeHtml(state.searchQuery)}» треков нет.</p>
+        <h2>${escapeHtml(t("library.noMatchTitle"))}</h2>
+        <p>${escapeHtml(t("library.noMatchDesc", { query: state.searchQuery }))}</p>
       </section>
     `;
   } else {
@@ -448,7 +581,7 @@ function renderLibraryTab(): void {
           ? `<div class="playlist-popover" data-pl-menu-root>
                ${
                  state.playlists.length === 0
-                   ? `<div class="playlist-popover-empty">Сначала создайте плейлист</div>`
+                   ? `<div class="playlist-popover-empty">${escapeHtml(t("library.noPlaylistsYet"))}</div>`
                    : state.playlists
                        .map(
                          (p) =>
@@ -462,27 +595,27 @@ function renderLibraryTab(): void {
         return `
           <tr data-track-id="${track.id}" class="${isActive ? "is-active" : ""} ${isMenuOpen ? "menu-open" : ""}">
             <td class="play-col">
-              <button class="btn-play-row" title="${isActive && state.player.is_playing ? "Пауза" : "Воспроизвести"}">${playGlyph}</button>
+              <button class="btn-play-row" title="${escapeHtml(isActive && state.player.is_playing ? t("player.pause") : t("player.play"))}">${playGlyph}</button>
             </td>
             <td class="cover-cell">${coverHtml}</td>
             <td class="track-title">${escapeHtml(track.title)}</td>
-            <td class="track-sub">${escapeHtml(track.artist)}</td>
+            <td class="track-sub">${escapeHtml(formatArtistDisplay(track.artist))}</td>
             <td class="track-sub">${escapeHtml(track.album ?? "—")}</td>
             <td class="num-col">${track.duration_sec ? formatDuration(track.duration_sec) : "—"}</td>
-            <td class="num-col" data-stats-id="${track.id}" title="Прослушивания / Пропуски">${track.play_count} / ${track.skip_count}</td>
+            <td class="num-col" data-stats-id="${track.id}" title="${escapeHtml(t("col.statsTooltip"))}">${track.play_count} / ${track.skip_count}</td>
             <td class="actions-col" data-pl-menu-root>
               <div class="row-actions">
                 <button
                   class="btn-icon"
                   data-action="open-pl-menu"
                   data-track-id="${track.id}"
-                  title="Добавить в плейлист"
+                  title="${escapeHtml(t("library.addToPlaylist"))}"
                 >+</button>
                 <button
                   class="btn-icon-danger"
                   data-action="remove-track"
                   data-track-id="${track.id}"
-                  title="Удалить из библиотеки"
+                  title="${escapeHtml(t("library.removeTrack"))}"
                 >✕</button>
               </div>
               ${popoverHtml}
@@ -494,7 +627,7 @@ function renderLibraryTab(): void {
 
     bodyHtml = `
       <div class="library-meta">
-        <span>Показано ${filtered.length} из ${state.tracks.length}</span>
+        <span>${escapeHtml(t("library.showing", { shown: filtered.length, total: state.tracks.length }))}</span>
         <span>MP3 · FLAC · OGG · WAV</span>
       </div>
       <table class="track-table">
@@ -502,11 +635,11 @@ function renderLibraryTab(): void {
           <tr>
             <th class="play-col"></th>
             <th class="cover-cell"></th>
-            <th>Название</th>
-            <th>Исполнитель</th>
-            <th>Альбом</th>
-            <th class="num-col">Время</th>
-            <th class="num-col" title="Прослушивания / Пропуски">▶ / ⏭</th>
+            <th>${escapeHtml(t("col.title"))}</th>
+            <th>${escapeHtml(t("col.artist"))}</th>
+            <th>${escapeHtml(t("col.album"))}</th>
+            <th class="num-col">${escapeHtml(t("col.duration"))}</th>
+            <th class="num-col" title="${escapeHtml(t("col.statsTooltip"))}">▶ / ⏭</th>
             <th class="actions-col"></th>
           </tr>
         </thead>
@@ -515,7 +648,7 @@ function renderLibraryTab(): void {
     `;
   }
 
-  content.innerHTML = `${toolbarHtml}${bodyHtml}${renderStatusFootnote()}`;
+  content.innerHTML = `${toolbarHtml}${bodyHtml}`;
 
   const searchInput = document.getElementById("search-input") as HTMLInputElement | null;
   if (searchInput) {
@@ -605,18 +738,18 @@ function renderPlaylistsTab(): void {
 
   const listHtml =
     state.playlists.length === 0
-      ? `<p class="track-sub">Плейлистов пока нет. Создайте первый выше.</p>`
+      ? `<p class="track-sub">${escapeHtml(t("playlists.emptyList"))}</p>`
       : state.playlists
           .map(
             (p) => `
           <div class="playlist-item ${p.id === state.selectedPlaylistId ? "active" : ""}" data-playlist-id="${p.id}">
             <div class="playlist-item-info">
               <div class="playlist-item-name">${escapeHtml(p.name)}</div>
-              <div class="playlist-item-count">Треков: ${p.track_count}</div>
+              <div class="playlist-item-count">${escapeHtml(t("playlists.trackCount", { count: p.track_count }))}</div>
             </div>
             <div class="playlist-item-actions">
-              <button class="btn-icon" data-action="rename-pl" data-playlist-id="${p.id}" title="Переименовать">✎</button>
-              <button class="btn-icon-danger" data-action="delete-pl" data-playlist-id="${p.id}" title="Удалить">✕</button>
+              <button class="btn-icon" data-action="rename-pl" data-playlist-id="${p.id}" title="${escapeHtml(t("playlists.rename"))}">✎</button>
+              <button class="btn-icon-danger" data-action="delete-pl" data-playlist-id="${p.id}" title="${escapeHtml(t("playlists.delete"))}">✕</button>
             </div>
           </div>
         `,
@@ -627,8 +760,8 @@ function renderPlaylistsTab(): void {
   if (!selectedPlaylist) {
     mainHtml = `
       <section class="empty-state">
-        <h2>Выберите плейлист</h2>
-        <p>Создайте новый плейлист слева или выберите существующий, чтобы управлять треками и получать рекомендации по нему.</p>
+        <h2>${escapeHtml(t("playlists.selectTitle"))}</h2>
+        <p>${escapeHtml(t("playlists.selectDesc"))}</p>
       </section>
     `;
   } else {
@@ -636,8 +769,8 @@ function renderPlaylistsTab(): void {
     const availableToAdd = state.tracks.filter((t) => !existingIds.has(t.id));
     const addOptions = availableToAdd
       .map(
-        (t) =>
-          `<option value="${t.id}">${escapeHtml(t.artist)} — ${escapeHtml(t.title)}</option>`,
+        (tr) =>
+          `<option value="${tr.id}">${escapeHtml(formatArtistDisplay(tr.artist))} — ${escapeHtml(tr.title)}</option>`,
       )
       .join("");
 
@@ -645,28 +778,28 @@ function renderPlaylistsTab(): void {
       availableToAdd.length > 0
         ? `<div class="playlist-add-bar">
              <select id="pl-add-track-select" class="select-input">
-               <option value="">Выберите трек из библиотеки…</option>
+               <option value="">${escapeHtml(t("playlists.addTrackPlaceholder"))}</option>
                ${addOptions}
              </select>
-             <button id="pl-add-track-btn" class="btn-secondary">+ Добавить трек</button>
+             <button id="pl-add-track-btn" class="btn-secondary">${escapeHtml(t("playlists.addTrackBtn"))}</button>
            </div>`
         : "";
 
     const tracksHtml =
       state.selectedPlaylistTracks.length === 0
         ? `<section class="empty-state">
-             <h2>Плейлист пуст</h2>
-             <p>Добавьте треки из библиотеки выше или прямо из вкладки «Библиотека».</p>
+             <h2>${escapeHtml(t("playlists.emptyTracksTitle"))}</h2>
+             <p>${escapeHtml(t("playlists.emptyTracksDesc"))}</p>
            </section>`
         : `<table class="track-table">
              <thead>
                <tr>
                  <th class="play-col"></th>
                  <th class="cover-cell"></th>
-                 <th>Название</th>
-                 <th>Исполнитель</th>
-                 <th class="num-col">Время</th>
-                 <th class="num-col" title="Прослушивания / Пропуски">▶ / ⏭</th>
+                 <th>${escapeHtml(t("col.title"))}</th>
+                 <th>${escapeHtml(t("col.artist"))}</th>
+                 <th class="num-col">${escapeHtml(t("col.duration"))}</th>
+                 <th class="num-col" title="${escapeHtml(t("col.statsTooltip"))}">▶ / ⏭</th>
                  <th class="actions-col"></th>
                </tr>
              </thead>
@@ -681,17 +814,17 @@ function renderPlaylistsTab(): void {
                      ? `<img class="cover-thumb" src="${escapeHtml(coverUrl)}" alt="" loading="lazy" />`
                      : `<div class="cover-placeholder" aria-hidden="true">♪</div>`;
                    const playCellHtml = isExternal
-                     ? `<span class="external-dot" title="Трек из CSV — используется для рекомендаций">◦</span>`
+                     ? `<span class="external-dot" title="${escapeHtml(t("playlists.externalTooltip"))}">◦</span>`
                      : `<button class="btn-play-row">${playGlyph}</button>`;
                    const statsCellHtml = isExternal
-                     ? `<span class="external-tag" title="Импортирован из CSV">CSV</span>`
+                     ? `<span class="external-tag" title="${escapeHtml(t("playlists.externalBadgeTitle"))}">CSV</span>`
                      : `${track.play_count} / ${track.skip_count}`;
                    return `
                      <tr data-track-id="${track.id}" data-external="${isExternal ? "1" : "0"}" class="${isActive ? "is-active" : ""} ${isExternal ? "is-external" : ""}">
                        <td class="play-col">${playCellHtml}</td>
                        <td class="cover-cell">${coverHtml}</td>
                        <td class="track-title">${escapeHtml(track.title)}</td>
-                       <td class="track-sub">${escapeHtml(track.artist)}</td>
+                       <td class="track-sub">${escapeHtml(formatArtistDisplay(track.artist))}</td>
                        <td class="num-col">${track.duration_sec ? formatDuration(track.duration_sec) : "—"}</td>
                        <td class="num-col" data-stats-id="${track.id}">${statsCellHtml}</td>
                        <td class="actions-col single">
@@ -700,7 +833,7 @@ function renderPlaylistsTab(): void {
                              class="btn-icon-danger"
                              data-action="remove-from-pl"
                              data-track-id="${track.id}"
-                             title="Убрать из плейлиста"
+                             title="${escapeHtml(t("playlists.removeFromPlaylist"))}"
                            >✕</button>
                          </div>
                        </td>
@@ -715,9 +848,9 @@ function renderPlaylistsTab(): void {
       <div class="playlist-header">
         <div>
           <h2>${escapeHtml(selectedPlaylist.name)}</h2>
-          <div class="track-sub">Треков в плейлисте: ${selectedPlaylist.track_count}</div>
+          <div class="track-sub">${escapeHtml(t("playlists.tracksInPlaylist", { count: selectedPlaylist.track_count }))}</div>
         </div>
-        <button id="rec-for-pl-btn" class="btn-primary">Рекомендации по плейлисту</button>
+        <button id="rec-for-pl-btn" class="btn-primary">${escapeHtml(t("playlists.recommendFromPlaylist"))}</button>
       </div>
       ${addBarHtml}
       ${tracksHtml}
@@ -732,12 +865,12 @@ function renderPlaylistsTab(): void {
             id="new-playlist-name"
             class="text-input"
             type="text"
-            placeholder="Новый плейлист…"
+            placeholder="${escapeHtml(t("playlists.newPlaceholder"))}"
           />
-          <button type="submit" class="btn-primary">Создать</button>
+          <button type="submit" class="btn-primary">${escapeHtml(t("playlists.create"))}</button>
         </form>
         <button id="import-csv-btn" class="btn-secondary btn-import-csv" ${state.isImportingCsv ? "disabled" : ""}>
-          ${state.isImportingCsv ? "Импорт CSV…" : "Импорт CSV"}
+          ${state.isImportingCsv ? escapeHtml(t("playlists.importingCsv")) : escapeHtml(t("playlists.importCsv"))}
         </button>
         <div class="playlist-list">${listHtml}</div>
       </aside>
@@ -781,7 +914,7 @@ function renderPlaylistsTab(): void {
       const id = Number(btn.dataset.playlistId);
       const pl = state.playlists.find((p) => p.id === id);
       if (!pl) return;
-      const nextName = window.prompt("Новое название плейлиста:", pl.name);
+      const nextName = window.prompt(t("playlists.renamePrompt"), pl.name);
       if (nextName && nextName.trim() && nextName.trim() !== pl.name) {
         void handleRenamePlaylist(id, nextName.trim());
       }
@@ -881,10 +1014,10 @@ function renderRecommendationsTab(): void {
   if (!content) return;
 
   const sourceOptions = [
-    `<option value="" ${state.recSourcePlaylistId === null ? "selected" : ""}>Вся библиотека</option>`,
+    `<option value="" ${state.recSourcePlaylistId === null ? "selected" : ""}>${escapeHtml(t("recs.entireLibrary"))}</option>`,
     ...state.playlists.map(
       (p) =>
-        `<option value="${p.id}" ${state.recSourcePlaylistId === p.id ? "selected" : ""}>Плейлист: ${escapeHtml(p.name)} (${p.track_count})</option>`,
+        `<option value="${p.id}" ${state.recSourcePlaylistId === p.id ? "selected" : ""}>${escapeHtml(t("recs.playlistOption", { name: p.name, count: p.track_count }))}</option>`,
     ),
   ].join("");
 
@@ -899,12 +1032,8 @@ function renderRecommendationsTab(): void {
   if (state.recommendations.length === 0) {
     bodyHtml = `
       <section class="empty-state">
-        <h2>Рекомендации пока не сформированы</h2>
-        <p>
-          Выберите источник (вся библиотека или плейлист) и нажмите
-          «Подобрать рекомендации». Подбор работает сразу через открытые
-          ListenBrainz + MusicBrainz API — без ключей и регистрации.
-        </p>
+        <h2>${escapeHtml(t("recs.emptyTitle"))}</h2>
+        <p>${escapeHtml(t("recs.emptyDesc"))}</p>
       </section>
     `;
   } else {
@@ -925,10 +1054,10 @@ function renderRecommendationsTab(): void {
 
     const detailPanelHtml = selectedRec
       ? `
-        <aside class="rec-detail-panel" aria-label="Ссылки на трек">
+        <aside class="rec-detail-panel" aria-label="${escapeHtml(t("recs.detailAria"))}">
           <div class="rec-detail-top">
-            <span class="rec-detail-label">Перейти к треку</span>
-            <button id="close-rec-detail-btn" class="btn-icon" title="Закрыть (Esc)" aria-label="Закрыть панель">✕</button>
+            <span class="rec-detail-label">${escapeHtml(t("recs.detailLabel"))}</span>
+            <button id="close-rec-detail-btn" class="btn-icon" title="${escapeHtml(t("common.closeEsc"))}" aria-label="${escapeHtml(t("recs.closePanelAria"))}">✕</button>
           </div>
           <div class="rec-detail-cover-wrap">
             ${renderRecCoverHtml(selectedRec.cover_url, "detail")}
@@ -936,7 +1065,7 @@ function renderRecommendationsTab(): void {
           <div class="rec-detail-meta">
             <h3 class="rec-detail-title">${escapeHtml(selectedRec.title)}</h3>
             <p class="rec-detail-artist">${escapeHtml(selectedRec.artist)}</p>
-            <span class="rec-score" title="Оценка релевантности">Релевантность: ${selectedRec.score.toFixed(1)}</span>
+            <span class="rec-score" title="${escapeHtml(t("recs.relevanceTooltip"))}">${escapeHtml(t("recs.relevance", { score: selectedRec.score.toFixed(1) }))}</span>
           </div>
           <p class="rec-reason">${escapeHtml(selectedRec.reason)}</p>
           <div class="rec-detail-links">
@@ -944,7 +1073,7 @@ function renderRecommendationsTab(): void {
               <span>Spotify</span><span aria-hidden="true">↗</span>
             </button>
             <button class="btn-service" data-open-url="${escapeHtml(selectedRec.links.yandex_music)}">
-              <span>Яндекс Музыка</span><span aria-hidden="true">↗</span>
+              <span>${escapeHtml(t("recs.externalYandex"))}</span><span aria-hidden="true">↗</span>
             </button>
             <button class="btn-service" data-open-url="${escapeHtml(selectedRec.links.youtube_music)}">
               <span>YouTube Music</span><span aria-hidden="true">↗</span>
@@ -955,7 +1084,7 @@ function renderRecommendationsTab(): void {
           </div>
           ${
             selectedRec.match_url
-              ? `<button class="btn-lastfm-link" data-open-url="${escapeHtml(selectedRec.match_url)}">Открыть на MusicBrainz ↗</button>`
+              ? `<button class="btn-lastfm-link" data-open-url="${escapeHtml(selectedRec.match_url)}">${escapeHtml(t("recs.openMusicBrainz"))}</button>`
               : ""
           }
         </aside>
@@ -964,8 +1093,8 @@ function renderRecommendationsTab(): void {
 
     bodyHtml = `
       <div class="library-meta">
-        <span>Рекомендовано треков: ${state.recommendations.length}</span>
-        <span>Нажмите на трек, чтобы открыть панель перехода</span>
+        <span>${escapeHtml(t("recs.countLabel", { count: state.recommendations.length }))}</span>
+        <span>${escapeHtml(t("recs.clickHint"))}</span>
       </div>
       <div class="rec-workspace ${selectedRec ? "has-detail" : ""}">
         <div class="rec-list-pane">
@@ -973,10 +1102,10 @@ function renderRecommendationsTab(): void {
             <thead>
               <tr>
                 <th class="cover-cell"></th>
-                <th>Название</th>
-                <th>Исполнитель</th>
-                <th>Почему рекомендовано</th>
-                <th class="num-col">Оценка</th>
+                <th>${escapeHtml(t("col.title"))}</th>
+                <th>${escapeHtml(t("col.artist"))}</th>
+                <th>${escapeHtml(t("col.reason"))}</th>
+                <th class="num-col">${escapeHtml(t("col.score"))}</th>
               </tr>
             </thead>
             <tbody>${rowsHtml}</tbody>
@@ -994,13 +1123,16 @@ function renderRecommendationsTab(): void {
           ${sourceOptions}
         </select>
         <button id="refresh-recs-btn" class="btn-primary" ${state.isRefreshingRecs ? "disabled" : ""}>
-          ${state.isRefreshingRecs ? "Подбор рекомендаций…" : "Подобрать рекомендации"}
+          ${state.isRefreshingRecs ? escapeHtml(t("recs.refreshing")) : escapeHtml(t("recs.refresh"))}
         </button>
+      </div>
+      <div class="toolbar-group">
+        <button id="ai-export-btn" class="btn-secondary">${escapeHtml(t("recs.exportAi"))}</button>
+        <button id="ai-import-btn" class="btn-secondary">${escapeHtml(t("recs.importJson"))}</button>
       </div>
     </div>
     ${warningHtml}
     ${bodyHtml}
-    ${renderStatusFootnote()}
   `;
 
   attachCoverFallbacks(content);
@@ -1012,6 +1144,15 @@ function renderRecommendationsTab(): void {
 
   document.getElementById("refresh-recs-btn")?.addEventListener("click", () => {
     void handleRefreshRecommendations();
+  });
+
+  document.getElementById("ai-export-btn")?.addEventListener("click", () => {
+    void openAiExportModal();
+  });
+
+  document.getElementById("ai-import-btn")?.addEventListener("click", () => {
+    state.aiModal = "import";
+    renderAiModal();
   });
 
   content.querySelectorAll<HTMLTableRowElement>("tbody tr[data-rec-id]").forEach((row) => {
@@ -1033,7 +1174,7 @@ function renderRecommendationsTab(): void {
       const url = btn.dataset.openUrl;
       if (url) {
         void openExternalUrl(url).catch((e) =>
-          showNotice(`Не удалось открыть ссылку: ${String(e)}`, "error"),
+          showNotice(t("notice.openUrlError", { err: String(e) }), "error"),
         );
       }
     });
@@ -1053,15 +1194,15 @@ function updatePlayerBar(): void {
         ${coverHtml}
         <div class="player-meta">
           <div class="player-title">${escapeHtml(track.title)}</div>
-          <div class="player-artist">${escapeHtml(track.artist)}</div>
+          <div class="player-artist">${escapeHtml(formatArtistDisplay(track.artist))}</div>
         </div>
       `;
     } else {
       infoEl.innerHTML = `
         <div class="player-cover-placeholder" aria-hidden="true">♪</div>
         <div class="player-meta">
-          <div class="player-title">Ничего не воспроизводится</div>
-          <div class="player-artist">Выберите трек из библиотеки</div>
+          <div class="player-title">${escapeHtml(t("player.nothingPlaying"))}</div>
+          <div class="player-artist">${escapeHtml(t("player.selectTrack"))}</div>
         </div>
       `;
     }
@@ -1069,7 +1210,10 @@ function updatePlayerBar(): void {
 
   const playPauseBtn = document.getElementById("play-pause-btn");
   if (playPauseBtn) {
-    playPauseBtn.textContent = state.player.is_playing ? "⏸" : "▶";
+    playPauseBtn.innerHTML = state.player.is_playing ? ICON_PAUSE : ICON_PLAY;
+    const playLabel = state.player.is_playing ? t("player.pause") : t("player.play");
+    playPauseBtn.title = playLabel;
+    playPauseBtn.setAttribute("aria-label", playLabel);
   }
 
   const dur = state.player.duration_sec > 0 ? state.player.duration_sec : 0;
@@ -1088,14 +1232,25 @@ function updatePlayerBar(): void {
     if (posEl) posEl.textContent = formatDuration(pos);
   }
 
-  const volSlider = document.getElementById("volume-slider") as HTMLInputElement | null;
-  const volPct = document.getElementById("volume-pct");
-  if (volSlider && document.activeElement !== volSlider) {
-    volSlider.value = String(state.player.volume);
-    volSlider.style.setProperty("--progress", `${Math.round(state.player.volume * 100)}%`);
+  const vol = state.player.volume;
+  const volPct = Math.round(vol * 100);
+  if (vol > 0.001) {
+    state.lastNonZeroVolume = vol;
   }
-  if (volPct) {
-    volPct.textContent = `${Math.round(state.player.volume * 100)}%`;
+  const volSlider = document.getElementById("volume-slider") as HTMLInputElement | null;
+  if (volSlider && document.activeElement !== volSlider) {
+    volSlider.value = String(vol);
+    volSlider.style.setProperty("--progress", `${volPct}%`);
+    volSlider.title = t("player.volumeTooltip", { pct: volPct });
+  }
+  const volMuteBtn = document.getElementById("volume-mute-btn") as HTMLButtonElement | null;
+  if (volMuteBtn) {
+    volMuteBtn.innerHTML = renderVolumeIcon(vol);
+    volMuteBtn.title =
+      vol <= 0.001
+        ? t("player.unmuteTooltip")
+        : t("player.muteTooltip", { pct: volPct });
+    volMuteBtn.setAttribute("aria-label", t("player.volumeAria"));
   }
 }
 
@@ -1113,7 +1268,7 @@ async function handleTrackClick(trackId: number): Promise<void> {
     }
     await playTrack(trackId);
   } catch (err) {
-    showNotice(`Ошибка воспроизведения: ${String(err)}`, "error");
+    showNotice(t("notice.playError", { err: String(err) }), "error");
   }
 }
 
@@ -1132,7 +1287,7 @@ async function togglePlayPause(): Promise<void> {
       }
     }
   } catch (err) {
-    showNotice(`Ошибка воспроизведения: ${String(err)}`, "error");
+    showNotice(t("notice.playError", { err: String(err) }), "error");
   }
 }
 
@@ -1151,7 +1306,7 @@ async function playAdjacentTrack(
   try {
     await playTrack(list[nextIdx].id);
   } catch (err) {
-    showNotice(`Ошибка переключения трека: ${String(err)}`, "error");
+    showNotice(t("notice.switchError", { err: String(err) }), "error");
   }
 }
 
@@ -1163,7 +1318,7 @@ async function handleAddFolder(): Promise<void> {
 
     state.isScanning = true;
     renderActiveTab();
-    showNotice(`Сканирование папки: ${folderPath}…`, "info");
+    showNotice(t("notice.scanningFolder", { path: folderPath }), "info");
 
     const summary = await scanFolder(folderPath);
     const [status, tracks] = await Promise.all([
@@ -1174,13 +1329,20 @@ async function handleAddFolder(): Promise<void> {
     state.tracks = tracks;
 
     const errSuffix =
-      summary.skipped_errors > 0 ? `, пропущено: ${summary.skipped_errors}` : "";
+      summary.skipped_errors > 0
+        ? t("notice.scanSkipped", { count: summary.skipped_errors })
+        : "";
     showNotice(
-      `Сканирование завершено (файлов: ${summary.scanned_files}): добавлено ${summary.added_tracks}, обновлено ${summary.updated_tracks}${errSuffix}`,
+      t("notice.scanDone", {
+        files: summary.scanned_files,
+        added: summary.added_tracks,
+        updated: summary.updated_tracks,
+        skipped: errSuffix,
+      }),
       "success",
     );
   } catch (err) {
-    showNotice(`Ошибка сканирования: ${String(err)}`, "error");
+    showNotice(t("notice.scanError", { err: String(err) }), "error");
   } finally {
     state.isScanning = false;
     renderHeader();
@@ -1208,7 +1370,7 @@ async function handleRemoveTrack(trackId: number): Promise<void> {
     renderActiveTab();
     updatePlayerBar();
   } catch (err) {
-    showNotice(`Не удалось удалить трек: ${String(err)}`, "error");
+    showNotice(t("notice.removeTrackError", { err: String(err) }), "error");
   }
 }
 
@@ -1217,7 +1379,7 @@ async function selectPlaylist(playlistId: number): Promise<void> {
   try {
     state.selectedPlaylistTracks = await getPlaylistTracks(playlistId);
   } catch (err) {
-    showNotice(`Ошибка загрузки плейлиста: ${String(err)}`, "error");
+    showNotice(t("notice.loadPlaylistError", { err: String(err) }), "error");
   }
   renderActiveTab();
 }
@@ -1230,7 +1392,7 @@ async function handleImportCsv(): Promise<void> {
 
     state.isImportingCsv = true;
     renderActiveTab();
-    showNotice("Импорт CSV-таблицы…", "info");
+    showNotice(t("notice.importingCsv"), "info");
 
     const summary = await importCsvPlaylist(csvPath);
     state.playlists = await getPlaylists();
@@ -1238,13 +1400,19 @@ async function handleImportCsv(): Promise<void> {
     state.selectedPlaylistTracks = await getPlaylistTracks(summary.playlist.id);
 
     const skippedSuffix =
-      summary.skipped_rows > 0 ? `, пропущено: ${summary.skipped_rows}` : "";
+      summary.skipped_rows > 0
+        ? t("notice.scanSkipped", { count: summary.skipped_rows })
+        : "";
     showNotice(
-      `Импортирован плейлист «${summary.playlist.name}»: ${summary.imported_tracks} треков${skippedSuffix}. Нажмите «Рекомендации по плейлисту».`,
+      t("notice.csvDone", {
+        name: summary.playlist.name,
+        count: summary.imported_tracks,
+        skipped: skippedSuffix,
+      }),
       "success",
     );
   } catch (err) {
-    showNotice(`Ошибка импорта CSV: ${String(err)}`, "error");
+    showNotice(t("notice.csvError", { err: String(err) }), "error");
   } finally {
     state.isImportingCsv = false;
     renderActiveTab();
@@ -1257,10 +1425,10 @@ async function handleCreatePlaylist(name: string): Promise<void> {
     state.playlists = await getPlaylists();
     state.selectedPlaylistId = created.id;
     state.selectedPlaylistTracks = [];
-    showNotice(`Плейлист «${created.name}» создан`, "success");
+    showNotice(t("notice.playlistCreated", { name: created.name }), "success");
     renderActiveTab();
   } catch (err) {
-    showNotice(`Ошибка создания плейлиста: ${String(err)}`, "error");
+    showNotice(t("notice.createPlaylistError", { err: String(err) }), "error");
   }
 }
 
@@ -1273,7 +1441,7 @@ async function handleRenamePlaylist(
     state.playlists = await getPlaylists();
     renderActiveTab();
   } catch (err) {
-    showNotice(`Ошибка переименования: ${String(err)}`, "error");
+    showNotice(t("notice.renamePlaylistError", { err: String(err) }), "error");
   }
 }
 
@@ -1292,7 +1460,7 @@ async function handleDeletePlaylist(playlistId: number): Promise<void> {
     }
     renderActiveTab();
   } catch (err) {
-    showNotice(`Ошибка удаления плейлиста: ${String(err)}`, "error");
+    showNotice(t("notice.deletePlaylistError", { err: String(err) }), "error");
   }
 }
 
@@ -1307,16 +1475,17 @@ async function handleAddTrackToPlaylist(
       state.selectedPlaylistTracks = await getPlaylistTracks(playlistId);
     }
     const plName =
-      state.playlists.find((p) => p.id === playlistId)?.name ?? "плейлист";
+      state.playlists.find((p) => p.id === playlistId)?.name ??
+      t("playlists.defaultName");
     showNotice(
       added
-        ? `Трек добавлен в «${plName}»`
-        : `Трек уже есть в «${plName}»`,
+        ? t("notice.trackAdded", { name: plName })
+        : t("notice.trackAlreadyInPlaylist", { name: plName }),
       added ? "success" : "info",
     );
     renderActiveTab();
   } catch (err) {
-    showNotice(`Ошибка добавления трека: ${String(err)}`, "error");
+    showNotice(t("notice.addTrackError", { err: String(err) }), "error");
   }
 }
 
@@ -1330,7 +1499,10 @@ async function handleRemoveTrackFromPlaylist(
     state.selectedPlaylistTracks = await getPlaylistTracks(playlistId);
     renderActiveTab();
   } catch (err) {
-    showNotice(`Ошибка удаления из плейлиста: ${String(err)}`, "error");
+    showNotice(
+      t("notice.removeFromPlaylistError", { err: String(err) }),
+      "error",
+    );
   }
 }
 
@@ -1338,7 +1510,7 @@ async function handleResolveUnknownTracks(): Promise<void> {
   if (state.isResolvingTags) return;
   state.isResolvingTags = true;
   renderActiveTab();
-  showNotice("Распознавание исполнителей и названий через MusicBrainz…", "info");
+  showNotice(t("notice.resolvingTags"), "info");
 
   try {
     const resolved = await resolveUnknownTracks();
@@ -1353,12 +1525,12 @@ async function handleResolveUnknownTracks(): Promise<void> {
     }
     showNotice(
       resolved > 0
-        ? `Распознано треков: ${resolved}`
-        : "Новых совпадений в MusicBrainz не найдено",
+        ? t("notice.resolvedCount", { count: resolved })
+        : t("notice.resolvedNone"),
       resolved > 0 ? "success" : "info",
     );
   } catch (err) {
-    showNotice(`Ошибка распознавания: ${String(err)}`, "error");
+    showNotice(t("notice.resolveError", { err: String(err) }), "error");
   } finally {
     state.isResolvingTags = false;
     renderHeader();
@@ -1394,10 +1566,10 @@ async function handleRefreshRecommendations(): Promise<void> {
       // Ignore secondary refresh errors
     }
     if (!result.warning && result.items.length > 0) {
-      showNotice(`Подобрано рекомендаций: ${result.items.length}`, "success");
+      showNotice(t("notice.recsDone", { count: result.items.length }), "success");
     }
   } catch (err) {
-    state.recWarning = `Ошибка получения рекомендаций: ${String(err)}`;
+    state.recWarning = t("notice.recsError", { err: String(err) });
   } finally {
     state.isRefreshingRecs = false;
     if (state.activeTab === "recommendations") {
@@ -1460,13 +1632,70 @@ async function init(): Promise<void> {
             renderActiveTab();
           }
           showNotice(
-            `Автоматически добавлены новые треки: +${payload.added_tracks}`,
+            t("notice.autoAdded", { count: payload.added_tracks }),
             "success",
           );
         } catch {
           // Ignore transient UI refresh errors
         }
       })();
+    }),
+    onRecommendationsUpdated((payload) => {
+      const rec = state.recommendations.find((r) => r.id === payload.id);
+      if (!rec) return;
+      if (payload.cover_url) {
+        rec.cover_url = payload.cover_url;
+      }
+      if (payload.match_url) {
+        rec.match_url = payload.match_url;
+      }
+      if (state.activeTab !== "recommendations") return;
+
+      // Surgical DOM patch: never re-render #content, never close side panel or reset scroll
+      if (payload.cover_url) {
+        const thumbCell = document.querySelector<HTMLElement>(
+          `tr[data-rec-id="${payload.id}"] td.cover-cell`,
+        );
+        if (thumbCell) {
+          thumbCell.innerHTML = renderRecCoverHtml(rec.cover_url, "thumb");
+          attachCoverFallbacks(thumbCell);
+        }
+      }
+
+      if (state.selectedRecId === payload.id) {
+        const panel = document.querySelector<HTMLElement>(".rec-detail-panel");
+        if (!panel) return;
+
+        if (payload.cover_url) {
+          const coverWrap = panel.querySelector<HTMLElement>(".rec-detail-cover-wrap");
+          if (coverWrap) {
+            coverWrap.innerHTML = renderRecCoverHtml(rec.cover_url, "detail");
+            attachCoverFallbacks(coverWrap);
+          }
+        }
+
+        if (payload.match_url) {
+          const existingLink = panel.querySelector<HTMLButtonElement>(".btn-lastfm-link");
+          if (existingLink) {
+            existingLink.dataset.openUrl = payload.match_url;
+          } else {
+            const url = payload.match_url;
+            const linkBtn = document.createElement("button");
+            linkBtn.className = "btn-lastfm-link";
+            linkBtn.dataset.openUrl = url;
+            linkBtn.textContent = t("recs.openMusicBrainz");
+            linkBtn.addEventListener("click", () => {
+              const targetUrl = linkBtn.dataset.openUrl;
+              if (targetUrl) {
+                void openExternalUrl(targetUrl).catch((e) =>
+                  showNotice(t("notice.openUrlError", { err: String(e) }), "error"),
+                );
+              }
+            });
+            panel.appendChild(linkBtn);
+          }
+        }
+      }
     }),
   ]);
 
@@ -1488,12 +1717,328 @@ async function init(): Promise<void> {
       state.selectedPlaylistTracks = await getPlaylistTracks(playlists[0].id);
     }
   } catch (err) {
-    showNotice(`Ошибка загрузки данных: ${String(err)}`, "error");
+    showNotice(t("notice.initError", { err: String(err) }), "error");
   }
 
   renderHeader();
   renderActiveTab();
   updatePlayerBar();
+}
+
+async function refreshAiPromptPreviewOnly(count: number): Promise<void> {
+  const seq = ++aiPromptRequestSeq;
+  try {
+    const text = await exportAiPrompt(state.recSourcePlaylistId, count);
+    if (seq !== aiPromptRequestSeq || state.aiModal !== "export") return;
+    state.aiPromptText = text;
+    const preview = document.querySelector<HTMLElement>(".ai-prompt-preview");
+    if (preview && preview.textContent !== text) {
+      preview.textContent = text;
+    }
+    const copyBtn = document.getElementById("ai-copy-prompt-btn") as HTMLButtonElement | null;
+    const saveBtn = document.getElementById("ai-save-prompt-btn") as HTMLButtonElement | null;
+    const hasText = text.length > 0;
+    if (copyBtn) copyBtn.disabled = !hasText;
+    if (saveBtn) saveBtn.disabled = !hasText;
+  } catch (err) {
+    if (seq !== aiPromptRequestSeq || state.aiModal !== "export") return;
+    showNotice(t("notice.promptError", { err: String(err) }), "error");
+  }
+}
+
+async function openAiExportModal(): Promise<void> {
+  if (aiPromptDebounceTimer !== null) {
+    window.clearTimeout(aiPromptDebounceTimer);
+    aiPromptDebounceTimer = null;
+  }
+  const seq = ++aiPromptRequestSeq;
+  state.aiModal = "export";
+  state.aiPromptText = "";
+  state.isAiBusy = true;
+  renderAiModal();
+  try {
+    const text = await exportAiPrompt(
+      state.recSourcePlaylistId,
+      state.aiPromptCount,
+    );
+    if (seq !== aiPromptRequestSeq || state.aiModal !== "export") return;
+    state.aiPromptText = text;
+  } catch (err) {
+    if (seq !== aiPromptRequestSeq) return;
+    state.aiModal = null;
+    showNotice(t("notice.promptError", { err: String(err) }), "error");
+  } finally {
+    if (seq === aiPromptRequestSeq) {
+      state.isAiBusy = false;
+      renderAiModal();
+    }
+  }
+}
+
+async function copyTextToClipboard(text: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return;
+  } catch {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    document.execCommand("copy");
+    document.body.removeChild(area);
+  }
+}
+
+function renderAiModal(): void {
+  const host = document.getElementById("modal-host");
+  if (!host) return;
+
+  if (state.aiModal === null) {
+    host.innerHTML = "";
+    return;
+  }
+
+  if (state.aiModal === "export") {
+    const sourcePlaylist = state.playlists.find(
+      (p) => p.id === state.recSourcePlaylistId,
+    );
+    const sourceDesc = sourcePlaylist
+      ? t("ai.sourcePlaylist", {
+          name: sourcePlaylist.name,
+          count: sourcePlaylist.track_count,
+        })
+      : t("ai.sourceLibrary", { count: state.tracks.length });
+
+    host.innerHTML = `
+      <div class="modal-backdrop" id="ai-modal-backdrop">
+        <div class="modal-dialog" role="dialog" aria-modal="true" aria-label="${escapeHtml(t("ai.exportTitle"))}">
+          <div class="modal-header">
+            <h3>${escapeHtml(t("ai.exportTitle"))}</h3>
+            <button id="ai-modal-close" class="btn-icon" title="${escapeHtml(t("common.closeEsc"))}" aria-label="${escapeHtml(t("common.close"))}">✕</button>
+          </div>
+          <div class="modal-body">
+            <div class="ai-export-controls">
+              <span class="track-sub">${escapeHtml(sourceDesc)}</span>
+              <label class="ai-count-label">
+                ${escapeHtml(t("ai.tracksLabel"))}
+                <input
+                  id="ai-prompt-count"
+                  class="text-input ai-count-input"
+                  type="number"
+                  min="1"
+                  max="200"
+                  step="1"
+                  value="${state.aiPromptCount}"
+                />
+              </label>
+            </div>
+            <div id="ai-count-warning-wrap" class="ai-count-warning-wrap ${state.aiPromptCount > 50 ? "is-visible" : ""}">
+              <div class="ai-count-warning">
+                ${escapeHtml(t("ai.largeCountWarning"))}
+              </div>
+            </div>
+            <pre class="ai-prompt-preview">${
+              state.isAiBusy
+                ? escapeHtml(t("ai.generatingPrompt"))
+                : escapeHtml(state.aiPromptText)
+            }</pre>
+          </div>
+          <div class="modal-footer">
+            <button id="ai-save-prompt-btn" class="btn-secondary" ${state.isAiBusy || !state.aiPromptText ? "disabled" : ""}>${escapeHtml(t("ai.saveMd"))}</button>
+            <button id="ai-copy-prompt-btn" class="btn-primary" ${state.isAiBusy || !state.aiPromptText ? "disabled" : ""}>${escapeHtml(t("ai.copyPrompt"))}</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const closeExportModal = (): void => {
+      if (aiPromptDebounceTimer !== null) {
+        window.clearTimeout(aiPromptDebounceTimer);
+        aiPromptDebounceTimer = null;
+      }
+      state.aiModal = null;
+      renderAiModal();
+    };
+
+    document.getElementById("ai-modal-backdrop")?.addEventListener("click", (ev) => {
+      if (ev.target === ev.currentTarget) {
+        closeExportModal();
+      }
+    });
+    document.getElementById("ai-modal-close")?.addEventListener("click", () => {
+      closeExportModal();
+    });
+    const countInput = document.getElementById("ai-prompt-count") as HTMLInputElement | null;
+    const countWarningWrap = document.getElementById("ai-count-warning-wrap");
+    countInput?.addEventListener("input", () => {
+      const raw = Number(countInput.value);
+      countWarningWrap?.classList.toggle("is-visible", Number.isFinite(raw) && raw > 50);
+      if (aiPromptDebounceTimer !== null) {
+        window.clearTimeout(aiPromptDebounceTimer);
+      }
+      aiPromptDebounceTimer = window.setTimeout(() => {
+        aiPromptDebounceTimer = null;
+        if (!Number.isFinite(raw) || countInput.value.trim() === "") return;
+        const clamped = Math.min(200, Math.max(1, Math.round(raw)));
+        if (clamped !== state.aiPromptCount) {
+          state.aiPromptCount = clamped;
+          void refreshAiPromptPreviewOnly(clamped);
+        }
+      }, 280);
+    });
+    countInput?.addEventListener("blur", () => {
+      const raw = Number(countInput.value);
+      if (!Number.isFinite(raw) || countInput.value.trim() === "") {
+        countInput.value = String(state.aiPromptCount);
+        countWarningWrap?.classList.toggle("is-visible", state.aiPromptCount > 50);
+        return;
+      }
+      const clamped = Math.min(200, Math.max(1, Math.round(raw)));
+      countInput.value = String(clamped);
+      countWarningWrap?.classList.toggle("is-visible", clamped > 50);
+      if (clamped !== state.aiPromptCount) {
+        state.aiPromptCount = clamped;
+        void refreshAiPromptPreviewOnly(clamped);
+      }
+    });
+    document.getElementById("ai-copy-prompt-btn")?.addEventListener("click", () => {
+      void copyTextToClipboard(state.aiPromptText)
+        .then(() => {
+          showNotice(t("notice.promptCopied"), "success");
+        })
+        .catch((err) => {
+          showNotice(t("notice.promptCopyError", { err: String(err) }), "error");
+        });
+    });
+    document.getElementById("ai-save-prompt-btn")?.addEventListener("click", () => {
+      void (async () => {
+        try {
+          const target = await pickSavePromptFile("sonora-ai-prompt.md");
+          if (!target) return;
+          await saveAiPromptFile(target, state.aiPromptText);
+          showNotice(t("notice.promptSaved"), "success");
+        } catch (err) {
+          showNotice(t("notice.promptSaveError", { err: String(err) }), "error");
+        }
+      })();
+    });
+    return;
+  }
+
+  host.innerHTML = `
+    <div class="modal-backdrop" id="ai-modal-backdrop">
+      <div class="modal-dialog" role="dialog" aria-modal="true" aria-label="${escapeHtml(t("ai.importAria"))}">
+        <div class="modal-header">
+          <h3>${escapeHtml(t("ai.importTitle"))}</h3>
+          <button id="ai-modal-close" class="btn-icon" title="${escapeHtml(t("common.closeEsc"))}" aria-label="${escapeHtml(t("common.close"))}">✕</button>
+        </div>
+        <div class="modal-body">
+          <p class="track-sub">${escapeHtml(t("ai.importHint"))}</p>
+          <textarea
+            id="ai-import-textarea"
+            class="ai-import-textarea"
+            placeholder='${escapeHtml(t("ai.importPlaceholder"))}'
+            ${state.isAiBusy ? "disabled" : ""}
+          >${escapeHtml(state.aiImportText)}</textarea>
+          <label class="ai-checkbox-row">
+            <input id="ai-enrich-covers" type="checkbox" ${state.aiEnrichCovers ? "checked" : ""} ${state.isAiBusy ? "disabled" : ""} />
+            <span>${escapeHtml(t("ai.enrichCovers"))}</span>
+          </label>
+        </div>
+        <div class="modal-footer">
+          <button id="ai-load-file-btn" class="btn-secondary" ${state.isAiBusy ? "disabled" : ""}>${escapeHtml(t("ai.loadFile"))}</button>
+          <button id="ai-import-submit-btn" class="btn-primary" ${state.isAiBusy ? "disabled" : ""}>
+            ${state.isAiBusy ? escapeHtml(t("ai.importingBtn")) : escapeHtml(t("ai.importBtn"))}
+          </button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  document.getElementById("ai-modal-backdrop")?.addEventListener("click", (ev) => {
+    if (ev.target === ev.currentTarget && !state.isAiBusy) {
+      state.aiModal = null;
+      renderAiModal();
+    }
+  });
+  document.getElementById("ai-modal-close")?.addEventListener("click", () => {
+    if (!state.isAiBusy) {
+      state.aiModal = null;
+      renderAiModal();
+    }
+  });
+  const textarea = document.getElementById("ai-import-textarea") as HTMLTextAreaElement | null;
+  textarea?.addEventListener("input", () => {
+    state.aiImportText = textarea.value;
+  });
+  document.getElementById("ai-enrich-covers")?.addEventListener("change", (ev) => {
+    state.aiEnrichCovers = (ev.target as HTMLInputElement).checked;
+  });
+  document.getElementById("ai-load-file-btn")?.addEventListener("click", () => {
+    void (async () => {
+      try {
+        const filePath = await pickAiJsonFile();
+        if (!filePath) return;
+        state.isAiBusy = true;
+        renderAiModal();
+        const result = await importAiRecommendationsFile(
+          filePath,
+          state.recSourcePlaylistId,
+          state.aiEnrichCovers,
+        );
+        state.recommendations = result.items;
+        state.selectedRecId = null;
+        state.recWarning = result.warning;
+        state.aiImportText = "";
+        state.aiModal = null;
+        state.activeTab = "recommendations";
+        renderHeader();
+        renderRecommendationsTab();
+        renderAiModal();
+        showNotice(t("notice.aiImported", { count: result.items.length }), "success");
+      } catch (err) {
+        showNotice(String(err), "error");
+      } finally {
+        state.isAiBusy = false;
+        renderAiModal();
+      }
+    })();
+  });
+  document.getElementById("ai-import-submit-btn")?.addEventListener("click", () => {
+    const raw = state.aiImportText.trim();
+    if (!raw) {
+      showNotice(t("notice.aiEmptyInput"), "warn");
+      return;
+    }
+    void (async () => {
+      state.isAiBusy = true;
+      renderAiModal();
+      try {
+        const result = await importAiRecommendations(
+          raw,
+          state.recSourcePlaylistId,
+          state.aiEnrichCovers,
+        );
+        state.recommendations = result.items;
+        state.selectedRecId = null;
+        state.recWarning = result.warning;
+        state.aiImportText = "";
+        state.aiModal = null;
+        state.activeTab = "recommendations";
+        renderHeader();
+        renderRecommendationsTab();
+        renderAiModal();
+        showNotice(t("notice.aiImported", { count: result.items.length }), "success");
+      } catch (err) {
+        showNotice(String(err), "error");
+      } finally {
+        state.isAiBusy = false;
+        renderAiModal();
+      }
+    })();
+  });
 }
 
 void init();

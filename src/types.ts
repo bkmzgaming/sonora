@@ -87,3 +87,9 @@ export interface TrackStatsPayload {
   play_count: number;
   skip_count: number;
 }
+
+export interface RecommendationUpdatedPayload {
+  id: number;
+  cover_url: string | null;
+  match_url: string | null;
+}

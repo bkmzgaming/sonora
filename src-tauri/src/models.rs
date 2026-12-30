@@ -101,3 +101,10 @@ pub struct TrackStatsPayload {
     pub play_count: i64,
     pub skip_count: i64,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecommendationUpdatedPayload {
+    pub id: i64,
+    pub cover_url: Option<String>,
+    pub match_url: Option<String>,
+}

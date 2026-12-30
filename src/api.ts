@@ -1,7 +1,8 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { getLang, t } from "./i18n";
 import type {
   AppStatus,
   CsvImportSummary,
@@ -10,6 +11,7 @@ import type {
   Playlist,
   Recommendation,
   RecommendationResult,
+  RecommendationUpdatedPayload,
   ScanSummary,
   Track,
   TrackEndedPayload,
@@ -112,12 +114,85 @@ export function importCsvPlaylist(csvPath: string): Promise<CsvImportSummary> {
   return invoke<CsvImportSummary>("import_csv_playlist", { csvPath });
 }
 
+export function exportAiPrompt(
+  playlistId: number | null,
+  count = 20,
+): Promise<string> {
+  return invoke<string>("export_ai_prompt", {
+    playlistId,
+    count,
+    lang: getLang(),
+  });
+}
+
+export function saveAiPromptFile(path: string, content: string): Promise<void> {
+  return invoke<void>("save_ai_prompt_file", { path, content });
+}
+
+export function importAiRecommendations(
+  rawText: string,
+  playlistId: number | null,
+  enrichCovers = true,
+): Promise<RecommendationResult> {
+  return invoke<RecommendationResult>("import_ai_recommendations", {
+    rawText,
+    playlistId,
+    enrichCovers,
+    lang: getLang(),
+  });
+}
+
+export function importAiRecommendationsFile(
+  path: string,
+  playlistId: number | null,
+  enrichCovers = true,
+): Promise<RecommendationResult> {
+  return invoke<RecommendationResult>("import_ai_recommendations_file", {
+    path,
+    playlistId,
+    enrichCovers,
+    lang: getLang(),
+  });
+}
+
+export async function pickSavePromptFile(
+  defaultName = "sonora-ai-prompt.md",
+): Promise<string | null> {
+  const selected = await save({
+    title: t("dialog.savePrompt"),
+    defaultPath: defaultName,
+    filters: [
+      { name: t("dialog.mdFilter"), extensions: ["md"] },
+      { name: t("dialog.txtFilter"), extensions: ["txt"] },
+    ],
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+export async function pickAiJsonFile(): Promise<string | null> {
+  const selected = await open({
+    directory: false,
+    multiple: false,
+    title: t("dialog.pickAiJson"),
+    filters: [{ name: t("dialog.jsonFilter"), extensions: ["json", "txt"] }],
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+export function onRecommendationsUpdated(
+  handler: (payload: RecommendationUpdatedPayload) => void,
+): Promise<UnlistenFn> {
+  return listen<RecommendationUpdatedPayload>("recommendations:updated", (e) =>
+    handler(e.payload),
+  );
+}
+
 export async function pickCsvFile(): Promise<string | null> {
   const selected = await open({
     directory: false,
     multiple: false,
-    title: "Выберите CSV-файл с треками",
-    filters: [{ name: "CSV таблицы", extensions: ["csv"] }],
+    title: t("dialog.pickCsv"),
+    filters: [{ name: t("dialog.csvFilter"), extensions: ["csv"] }],
   });
   return typeof selected === "string" ? selected : null;
 }
@@ -164,7 +239,7 @@ export async function pickMusicFolder(): Promise<string | null> {
   const selected = await open({
     directory: true,
     multiple: false,
-    title: "Выберите папку с музыкой",
+    title: t("dialog.pickFolder"),
   });
   return typeof selected === "string" ? selected : null;
 }

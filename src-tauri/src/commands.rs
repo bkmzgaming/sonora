@@ -1,3 +1,4 @@
+use crate::ai_bridge;
 use crate::csv_import;
 use crate::logger;
 use crate::models::{
@@ -6,7 +7,9 @@ use crate::models::{
 };
 use crate::scanner;
 use crate::AppState;
+use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn now_unix_secs() -> i64 {
@@ -280,4 +283,84 @@ pub async fn import_csv_playlist(
         imported_tracks,
         skipped_rows: parsed.skipped_rows,
     })
+}
+
+#[tauri::command]
+pub fn export_ai_prompt(
+    playlist_id: Option<i64>,
+    count: Option<usize>,
+    lang: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<String, String> {
+    ai_bridge::build_ai_prompt(
+        &state.db,
+        playlist_id,
+        count.unwrap_or(ai_bridge::DEFAULT_PROMPT_REC_COUNT),
+        lang.as_deref(),
+    )
+}
+
+#[tauri::command]
+pub fn save_ai_prompt_file(path: String, content: String) -> Result<(), String> {
+    let target = PathBuf::from(&path);
+    fs::write(&target, content).map_err(|e| format!("Не удалось сохранить файл промпта: {e}"))
+}
+
+#[tauri::command]
+pub async fn import_ai_recommendations(
+    raw_text: String,
+    playlist_id: Option<i64>,
+    enrich_covers: Option<bool>,
+    lang: Option<String>,
+    app_handle: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<RecommendationResult, String> {
+    let result = ai_bridge::import_ai_recommendations_sync(
+        &state.db,
+        &raw_text,
+        playlist_id,
+        lang.as_deref(),
+    )?;
+    if enrich_covers.unwrap_or(true) && !result.items.is_empty() {
+        ai_bridge::spawn_cover_enrichment(
+            app_handle,
+            Arc::clone(&state.db),
+            state.discovery.clone(),
+            result.items.clone(),
+        );
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn import_ai_recommendations_file(
+    path: String,
+    playlist_id: Option<i64>,
+    enrich_covers: Option<bool>,
+    lang: Option<String>,
+    app_handle: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<RecommendationResult, String> {
+    let file_path = PathBuf::from(&path);
+    let content = tokio::task::spawn_blocking(move || fs::read_to_string(&file_path))
+        .await
+        .map_err(|e| format!("Ошибка потока чтения файла: {e}"))?
+        .map_err(|e| format!("Не удалось прочитать файл: {e}"))?;
+
+    let cleaned = content.trim_start_matches('\u{feff}');
+    let result = ai_bridge::import_ai_recommendations_sync(
+        &state.db,
+        cleaned,
+        playlist_id,
+        lang.as_deref(),
+    )?;
+    if enrich_covers.unwrap_or(true) && !result.items.is_empty() {
+        ai_bridge::spawn_cover_enrichment(
+            app_handle,
+            Arc::clone(&state.db),
+            state.discovery.clone(),
+            result.items.clone(),
+        );
+    }
+    Ok(result)
 }

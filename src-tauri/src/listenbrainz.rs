@@ -1849,6 +1849,28 @@ impl ListenBrainzClient {
             warning,
         })
     }
+
+    pub async fn lookup_track_cover_and_url(
+        &self,
+        db: &Database,
+        artist: &str,
+        title: &str,
+    ) -> (Option<String>, Option<String>) {
+        let clean_a = cleaner::clean_artist(artist);
+        let clean_t = cleaner::clean_title(title);
+        if clean_a.is_empty() || clean_t.is_empty() {
+            return (None, None);
+        }
+        let (matches, _, _) = self.search_mb_recording(db, &clean_a, &clean_t).await;
+        if matches.is_empty() {
+            return (None, None);
+        }
+        let cover_url = matches.iter().find_map(|m| m.cover_url.clone());
+        let match_url = matches
+            .first()
+            .and_then(|m| mb_recording_url(&m.recording_mbid));
+        (cover_url, match_url)
+    }
 }
 
 #[cfg(test)]

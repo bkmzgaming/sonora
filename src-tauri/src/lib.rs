@@ -1,3 +1,4 @@
+mod ai_bridge;
 mod audio;
 mod cleaner;
 mod commands;
@@ -201,6 +202,10 @@ pub fn run() {
             commands::refresh_recommendations,
             commands::resolve_unknown_tracks,
             commands::import_csv_playlist,
+            commands::export_ai_prompt,
+            commands::save_ai_prompt_file,
+            commands::import_ai_recommendations,
+            commands::import_ai_recommendations_file,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
