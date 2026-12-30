@@ -1,0 +1,31 @@
+[package]
+name = "audio-discovery-player"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "audio_discovery_player_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "sonora"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["protocol-asset"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+rodio = "0.20"
+lofty = "0.22"
+rusqlite = { version = "0.32", features = ["bundled"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+crossbeam-channel = "0.5"
+walkdir = "2"
+regex = "1"
+urlencoding = "2"
