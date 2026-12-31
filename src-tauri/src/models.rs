@@ -108,3 +108,19 @@ pub struct RecommendationUpdatedPayload {
     pub cover_url: Option<String>,
     pub match_url: Option<String>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LyricLine {
+    pub time_ms: u64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrackLyrics {
+    pub track_id: i64,
+    pub found: bool,
+    pub source: String,
+    pub synced: Vec<LyricLine>,
+    pub plain: Option<String>,
+    pub instrumental: bool,
+}

@@ -6,6 +6,7 @@ import { getLang, t } from "./i18n";
 import type {
   AppStatus,
   CsvImportSummary,
+  EqState,
   LibraryUpdatedPayload,
   PlayerState,
   Playlist,
@@ -15,6 +16,7 @@ import type {
   ScanSummary,
   Track,
   TrackEndedPayload,
+  TrackLyrics,
   TrackStatsPayload,
 } from "./types";
 
@@ -242,6 +244,42 @@ export async function pickMusicFolder(): Promise<string | null> {
     title: t("dialog.pickFolder"),
   });
   return typeof selected === "string" ? selected : null;
+}
+
+export function getLyrics(
+  trackId: number,
+  forceRefresh = false,
+): Promise<TrackLyrics> {
+  return invoke<TrackLyrics>("get_lyrics", { trackId, forceRefresh });
+}
+
+export function importLrcFile(
+  trackId: number,
+  path: string,
+): Promise<TrackLyrics> {
+  return invoke<TrackLyrics>("import_lrc_file", { trackId, path });
+}
+
+export async function pickLrcFile(): Promise<string | null> {
+  const selected = await open({
+    directory: false,
+    multiple: false,
+    title: t("dialog.pickLrc"),
+    filters: [{ name: t("dialog.lrcFilter"), extensions: ["lrc", "txt"] }],
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+export function getEqState(): Promise<EqState> {
+  return invoke<EqState>("get_eq_state");
+}
+
+export function setEqState(eqState: EqState): Promise<EqState> {
+  return invoke<EqState>("set_eq_state", { eqState });
+}
+
+export function resetEq(): Promise<EqState> {
+  return invoke<EqState>("reset_eq");
 }
 
 export function getCoverUrl(coverPath: string | null): string | null {

@@ -1,9 +1,10 @@
 use crate::ai_bridge;
 use crate::csv_import;
+use crate::eq::EqState;
 use crate::logger;
 use crate::models::{
     AppStatus, CsvImportSummary, PlayerState, Playlist, Recommendation, RecommendationResult,
-    ScanSummary, Track,
+    ScanSummary, Track, TrackLyrics,
 };
 use crate::scanner;
 use crate::AppState;
@@ -363,4 +364,59 @@ pub async fn import_ai_recommendations_file(
         );
     }
     Ok(result)
+}
+
+#[tauri::command]
+pub async fn get_lyrics(
+    track_id: i64,
+    force_refresh: Option<bool>,
+    state: tauri::State<'_, AppState>,
+) -> Result<TrackLyrics, String> {
+    state
+        .lyrics
+        .get_lyrics(&state.db, track_id, force_refresh.unwrap_or(false))
+        .await
+}
+
+#[tauri::command]
+pub async fn import_lrc_file(
+    track_id: i64,
+    path: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<TrackLyrics, String> {
+    let db = Arc::clone(&state.db);
+    let lyrics = state.lyrics.clone();
+    let file_path = PathBuf::from(&path);
+    tokio::task::spawn_blocking(move || lyrics.import_lrc_file(&db, track_id, &file_path))
+        .await
+        .map_err(|e| format!("Ошибка потока импорта .lrc: {e}"))?
+}
+
+fn persist_eq_state(db: &crate::db::Database, eq_state: &EqState) -> Result<(), String> {
+    let json = serde_json::to_string(eq_state)
+        .map_err(|e| format!("Ошибка сериализации эквалайзера: {e}"))?;
+    db.set_setting("eq_state", &json)
+        .map_err(|e| format!("Ошибка сохранения настроек эквалайзера: {e}"))
+}
+
+#[tauri::command]
+pub fn get_eq_state(state: tauri::State<'_, AppState>) -> EqState {
+    state.eq.get()
+}
+
+#[tauri::command]
+pub fn set_eq_state(
+    eq_state: EqState,
+    state: tauri::State<'_, AppState>,
+) -> Result<EqState, String> {
+    let applied = state.eq.set(eq_state);
+    persist_eq_state(&state.db, &applied)?;
+    Ok(applied)
+}
+
+#[tauri::command]
+pub fn reset_eq(state: tauri::State<'_, AppState>) -> Result<EqState, String> {
+    let applied = state.eq.reset();
+    persist_eq_state(&state.db, &applied)?;
+    Ok(applied)
 }

@@ -93,3 +93,38 @@ export interface RecommendationUpdatedPayload {
   cover_url: string | null;
   match_url: string | null;
 }
+
+export interface LyricLine {
+  time_ms: number;
+  text: string;
+}
+
+export interface TrackLyrics {
+  track_id: number;
+  found: boolean;
+  source: string;
+  synced: LyricLine[];
+  plain: string | null;
+  instrumental: boolean;
+}
+
+export type EqMode = "simple" | "parametric";
+export type EqFilterType = "low_shelf" | "peaking" | "high_shelf";
+
+export interface EqBand {
+  id: string;
+  enabled: boolean;
+  filter_type: EqFilterType;
+  freq: number;
+  gain_db: number;
+  q: number;
+}
+
+export interface EqState {
+  enabled: boolean;
+  mode: EqMode;
+  preamp_db: number;
+  auto_preamp: boolean;
+  active_preset: string | null;
+  bands: EqBand[];
+}

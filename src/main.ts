@@ -5,7 +5,9 @@ import {
   exportAiPrompt,
   getAppStatus,
   getCoverUrl,
+  getEqState,
   getLibraryTracks,
+  getLyrics,
   getPlayerState,
   getPlaylistTracks,
   getPlaylists,
@@ -13,6 +15,7 @@ import {
   importAiRecommendations,
   importAiRecommendationsFile,
   importCsvPlaylist,
+  importLrcFile,
   onLibraryUpdated,
   onPlayerError,
   onPlayerState,
@@ -23,6 +26,7 @@ import {
   pausePlayback,
   pickAiJsonFile,
   pickCsvFile,
+  pickLrcFile,
   pickMusicFolder,
   pickSavePromptFile,
   playTrack,
@@ -30,21 +34,29 @@ import {
   removeTrack,
   removeTrackFromPlaylist,
   renamePlaylist,
+  resetEq,
   resolveUnknownTracks,
   resumePlayback,
   saveAiPromptFile,
   scanFolder,
   seekPlayback,
+  setEqState,
   setVolume,
   stopPlayback,
 } from "./api";
 import { formatArtistDisplay, getLang, t, toggleLang } from "./i18n";
+import { PlaybackQueue } from "./queue";
 import type {
   AppStatus,
+  EqBand,
+  EqFilterType,
+  EqMode,
+  EqState,
   PlayerState,
   Playlist,
   Recommendation,
   Track,
+  TrackLyrics,
 } from "./types";
 import "./styles.css";
 
@@ -81,6 +93,14 @@ interface UiState {
   aiImportText: string;
   aiEnrichCovers: boolean;
   isAiBusy: boolean;
+  isLyricsOpen: boolean;
+  lyricsTrackId: number | null;
+  lyricsData: TrackLyrics | null;
+  isLoadingLyrics: boolean;
+  lyricsError: string | null;
+  activeLyricIndex: number;
+  eqState: EqState | null;
+  isEqOpen: boolean;
 }
 
 const state: UiState = {
@@ -118,15 +138,48 @@ const state: UiState = {
   aiImportText: "",
   aiEnrichCovers: true,
   isAiBusy: false,
+  isLyricsOpen: false,
+  lyricsTrackId: null,
+  lyricsData: null,
+  isLoadingLyrics: false,
+  lyricsError: null,
+  activeLyricIndex: -1,
+  eqState: null,
+  isEqOpen: false,
 };
 
 let aiPromptDebounceTimer: number | null = null;
 let aiPromptRequestSeq = 0;
+let lyricsRequestSeq = 0;
+let lyricsUserScrollUntil = 0;
+let lyricsProgrammaticScrollUntil = 0;
+const LYRICS_MANUAL_SCROLL_PAUSE_MS = 3000;
+let eqSyncTimer: number | null = null;
+const playbackQueue = new PlaybackQueue();
+let pendingRepeatTrackId: number | null = null;
+let pendingRepeatUntil = 0;
+
+const EQ_SIMPLE_FREQS = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
+const EQ_MAX_BANDS = 16;
+const EQ_PRESETS: Record<string, number[]> = {
+  flat: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+  rock: [4, 3, 1.5, -1, -2, 0.5, 2.5, 3.5, 4, 3],
+  electronic: [5, 4, 1.5, -1, -1.5, 0, 2, 3.5, 4.5, 5],
+  bass_boost: [6.5, 5.5, 4, 2, 0, 0, 0, 0, 0, 0],
+  vocal: [-2, -2, -1, 1, 3.5, 4, 3, 1.5, 0.5, -1],
+};
+
+const ICON_EQ = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="6" y1="20" x2="6" y2="14"/><line x1="6" y1="10" x2="6" y2="4"/><line x1="12" y1="20" x2="12" y2="10"/><line x1="12" y1="6" x2="12" y2="4"/><line x1="18" y1="20" x2="18" y2="16"/><line x1="18" y1="12" x2="18" y2="4"/><circle cx="6" cy="12" r="2"/><circle cx="12" cy="8" r="2"/><circle cx="18" cy="14" r="2"/></svg>`;
+
+const ICON_LYRICS = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16"/><path d="M4 12h10"/><path d="M4 18h7"/><path d="M19 11v7a2 2 0 1 1-2-2h2"/></svg>`;
 
 const ICON_PREV = `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6 5h2v14H6V5zm3.5 7 9.5 6.5V5.5L9.5 12z"/></svg>`;
 const ICON_PLAY = `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.14v13.72a.75.75 0 0 0 1.14.64l11.1-6.86a.75.75 0 0 0 0-1.28L9.14 4.5A.75.75 0 0 0 8 5.14z"/></svg>`;
 const ICON_PAUSE = `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 5a1 1 0 0 1 1-1h2.5a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H8a1 1 0 0 1-1-1V5zm5.5 0a1 1 0 0 1 1-1H16a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-2.5a1 1 0 0 1-1-1V5z"/></svg>`;
 const ICON_NEXT = `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M16 5h2v14h-2V5zM5 5.5v13L14.5 12 5 5.5z"/></svg>`;
+const ICON_SHUFFLE = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/><line x1="4" y1="4" x2="9" y2="9"/></svg>`;
+const ICON_REPEAT = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="17 2 21 6 17 10"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 22 3 18 7 14"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>`;
+const ICON_REPEAT_ONE = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="17 2 21 6 17 10"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 22 3 18 7 14"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/><path d="M10.8 10.6 12.2 9.5v5" stroke-width="1.9"/></svg>`;
 
 function renderVolumeIcon(volume: number): string {
   if (volume <= 0.001) {
@@ -227,7 +280,10 @@ function buildShell(): void {
         </div>
       </header>
       <div id="notice-host"></div>
-      <main id="content" class="content"></main>
+      <div class="workspace-body">
+        <main id="content" class="content"></main>
+        <aside id="lyrics-panel" class="lyrics-panel" aria-label="${escapeHtml(t("lyrics.panelAria"))}" hidden></aside>
+      </div>
       <footer class="player-bar">
         <div id="player-track-info" class="player-track-info">
           <div class="player-cover-placeholder" aria-hidden="true">♪</div>
@@ -238,9 +294,11 @@ function buildShell(): void {
         </div>
         <div class="player-center">
           <div class="player-controls">
-            <button id="prev-btn" class="btn-ctrl" title="${escapeHtml(t("player.prev"))}" aria-label="${escapeHtml(t("player.prev"))}">${ICON_PREV}</button>
-            <button id="play-pause-btn" class="btn-ctrl primary" title="${escapeHtml(t("player.play"))}" aria-label="${escapeHtml(t("player.play"))}">${ICON_PLAY}</button>
-            <button id="next-btn" class="btn-ctrl" title="${escapeHtml(t("player.next"))}" aria-label="${escapeHtml(t("player.next"))}">${ICON_NEXT}</button>
+            <button id="shuffle-btn" class="btn-ctrl mode-btn" type="button" title="${escapeHtml(t("player.shuffle"))}" aria-label="${escapeHtml(t("player.shuffle"))}" aria-pressed="false">${ICON_SHUFFLE}</button>
+            <button id="prev-btn" class="btn-ctrl" type="button" title="${escapeHtml(t("player.prev"))}" aria-label="${escapeHtml(t("player.prev"))}">${ICON_PREV}</button>
+            <button id="play-pause-btn" class="btn-ctrl primary" type="button" title="${escapeHtml(t("player.play"))}" aria-label="${escapeHtml(t("player.play"))}">${ICON_PLAY}</button>
+            <button id="next-btn" class="btn-ctrl" type="button" title="${escapeHtml(t("player.next"))}" aria-label="${escapeHtml(t("player.next"))}">${ICON_NEXT}</button>
+            <button id="repeat-btn" class="btn-ctrl mode-btn" type="button" title="${escapeHtml(t("player.repeatOff"))}" aria-label="${escapeHtml(t("player.repeatOff"))}">${ICON_REPEAT}</button>
           </div>
           <div class="player-seek-row">
             <span id="player-pos" class="time-label left">0:00</span>
@@ -257,6 +315,8 @@ function buildShell(): void {
           </div>
         </div>
         <div class="player-volume">
+          <button id="eq-toggle-btn" class="btn-ctrl eq-toggle-btn" title="${escapeHtml(t("eq.toggleTooltip"))}" aria-label="${escapeHtml(t("eq.toggleTooltip"))}">${ICON_EQ}</button>
+          <button id="lyrics-toggle-btn" class="btn-ctrl lyrics-toggle-btn" title="${escapeHtml(t("lyrics.toggleTooltip"))}" aria-label="${escapeHtml(t("lyrics.toggleTooltip"))}">${ICON_LYRICS}</button>
           <button id="volume-mute-btn" class="btn-ctrl volume-btn" title="${escapeHtml(t("player.muteTooltip", { pct: 85 }))}" aria-label="${escapeHtml(t("player.volumeAria"))}">${renderVolumeIcon(0.85)}</button>
           <input
             id="volume-slider"
@@ -270,6 +330,7 @@ function buildShell(): void {
           />
         </div>
       </footer>
+      <div id="eq-host"></div>
       <div id="modal-host"></div>
     </div>
   `;
@@ -287,15 +348,52 @@ function buildShell(): void {
     handleLanguageToggle();
   });
 
+  document.getElementById("eq-toggle-btn")?.addEventListener("click", () => {
+    state.isEqOpen = !state.isEqOpen;
+    if (state.isEqOpen && !state.eqState) {
+      void getEqState()
+        .then((eq) => {
+          state.eqState = eq;
+          renderEqPopover();
+        })
+        .catch((e) => showNotice(t("notice.eqError", { err: String(e) }), "error"));
+      return;
+    }
+    renderEqPopover();
+  });
+
+  document.getElementById("lyrics-toggle-btn")?.addEventListener("click", () => {
+    state.isLyricsOpen = !state.isLyricsOpen;
+    if (
+      state.isLyricsOpen &&
+      state.player.track_id !== null &&
+      state.lyricsTrackId !== state.player.track_id
+    ) {
+      void loadLyricsForCurrentTrack(false);
+    } else {
+      renderLyricsPanel();
+      if (state.isLyricsOpen) {
+        syncLyricsHighlight(true);
+      }
+    }
+  });
+
+  document.getElementById("shuffle-btn")?.addEventListener("click", () => {
+    handleToggleShuffle();
+  });
+  document.getElementById("repeat-btn")?.addEventListener("click", () => {
+    handleCycleRepeat();
+  });
   document.getElementById("prev-btn")?.addEventListener("click", () => {
-    void playAdjacentTrack(-1);
+    void handlePrevTrack();
   });
   document.getElementById("next-btn")?.addEventListener("click", () => {
-    void playAdjacentTrack(1);
+    void handleNextTrack("manual");
   });
   document.getElementById("play-pause-btn")?.addEventListener("click", () => {
     void togglePlayPause();
   });
+  updatePlaybackModeButtons();
 
   const seekSlider = document.getElementById("seek-slider") as HTMLInputElement;
   seekSlider.addEventListener("pointerdown", () => {
@@ -320,8 +418,18 @@ function buildShell(): void {
     state.isSeeking = false;
   });
   document.addEventListener("click", (ev) => {
-    if (state.openPlaylistMenuTrackId === null) return;
     const target = ev.target as HTMLElement;
+    const eqHost = document.getElementById("eq-host");
+    const path = ev.composedPath();
+    if (
+      state.isEqOpen &&
+      !(eqHost && path.includes(eqHost)) &&
+      !target.closest("#eq-toggle-btn")
+    ) {
+      state.isEqOpen = false;
+      renderEqPopover();
+    }
+    if (state.openPlaylistMenuTrackId === null) return;
     if (!target.closest("[data-pl-menu-root]")) {
       state.openPlaylistMenuTrackId = null;
       if (state.activeTab === "library") {
@@ -340,6 +448,11 @@ function buildShell(): void {
         renderAiModal();
         return;
       }
+      if (state.isEqOpen) {
+        state.isEqOpen = false;
+        renderEqPopover();
+        return;
+      }
       if (state.openPlaylistMenuTrackId !== null) {
         state.openPlaylistMenuTrackId = null;
         if (state.activeTab === "library") {
@@ -353,6 +466,11 @@ function buildShell(): void {
       ) {
         state.selectedRecId = null;
         renderRecommendationsTab();
+        return;
+      }
+      if (state.isLyricsOpen) {
+        state.isLyricsOpen = false;
+        renderLyricsPanel();
       }
     }
   });
@@ -439,6 +557,29 @@ function handleLanguageToggle(): void {
     renderAiModal();
     if (state.aiModal === "export") {
       void refreshAiPromptPreviewOnly(state.aiPromptCount);
+    }
+  }
+
+  const lyricsBtn = document.getElementById("lyrics-toggle-btn");
+  if (lyricsBtn) {
+    lyricsBtn.title = t("lyrics.toggleTooltip");
+    lyricsBtn.setAttribute("aria-label", t("lyrics.toggleTooltip"));
+  }
+  const eqBtn = document.getElementById("eq-toggle-btn");
+  if (eqBtn) {
+    eqBtn.title = t("eq.toggleTooltip");
+    eqBtn.setAttribute("aria-label", t("eq.toggleTooltip"));
+  }
+  if (state.isEqOpen) {
+    renderEqPopover();
+  }
+  if (state.isLyricsOpen) {
+    const prevLyricsScroll =
+      document.querySelector<HTMLElement>(".lyrics-body")?.scrollTop ?? 0;
+    renderLyricsPanel();
+    const nextLyricsBody = document.querySelector<HTMLElement>(".lyrics-body");
+    if (nextLyricsBody) {
+      nextLyricsBody.scrollTop = prevLyricsScroll;
     }
   }
 }
@@ -1252,20 +1393,73 @@ function updatePlayerBar(): void {
         : t("player.muteTooltip", { pct: volPct });
     volMuteBtn.setAttribute("aria-label", t("player.volumeAria"));
   }
+
+  updatePlaybackModeButtons();
+}
+
+function updatePlaybackModeButtons(): void {
+  const shuffleBtn = document.getElementById("shuffle-btn") as HTMLButtonElement | null;
+  if (shuffleBtn) {
+    shuffleBtn.classList.toggle("is-active", playbackQueue.shuffle);
+    const label = t("player.shuffle");
+    shuffleBtn.title = label;
+    shuffleBtn.setAttribute("aria-label", label);
+    shuffleBtn.setAttribute("aria-pressed", String(playbackQueue.shuffle));
+  }
+
+  const repeatBtn = document.getElementById("repeat-btn") as HTMLButtonElement | null;
+  if (repeatBtn) {
+    const mode = playbackQueue.repeat;
+    repeatBtn.classList.toggle("is-active", mode !== "off");
+    repeatBtn.innerHTML = mode === "one" ? ICON_REPEAT_ONE : ICON_REPEAT;
+    const label =
+      mode === "one"
+        ? t("player.repeatOne")
+        : mode === "all"
+          ? t("player.repeatAll")
+          : t("player.repeatOff");
+    repeatBtn.title = label;
+    repeatBtn.setAttribute("aria-label", label);
+  }
+}
+
+function handleToggleShuffle(): void {
+  playbackQueue.toggleShuffle(
+    state.player.track_id,
+    getCurrentQueue().map((t) => t.id),
+  );
+  updatePlaybackModeButtons();
+}
+
+function handleCycleRepeat(): void {
+  playbackQueue.cycleRepeat();
+  updatePlaybackModeButtons();
 }
 
 async function handleTrackClick(trackId: number): Promise<void> {
   try {
     if (state.player.track_id === trackId) {
+      if (playbackQueue.playQueue.length === 0) {
+        playbackQueue.setQueue(
+          getCurrentQueue().map((t) => t.id),
+          trackId,
+        );
+      }
       if (state.player.is_playing) {
         await pausePlayback();
       } else if (state.player.is_paused) {
         await resumePlayback();
       } else {
+        pendingRepeatTrackId = null;
         await playTrack(trackId);
       }
       return;
     }
+    pendingRepeatTrackId = null;
+    playbackQueue.setQueue(
+      getCurrentQueue().map((t) => t.id),
+      trackId,
+    );
     await playTrack(trackId);
   } catch (err) {
     showNotice(t("notice.playError", { err: String(err) }), "error");
@@ -1281,9 +1475,12 @@ async function togglePlayPause(): Promise<void> {
     } else if (state.player.track_id !== null) {
       await playTrack(state.player.track_id);
     } else {
-      const list = getCurrentQueue();
-      if (list.length > 0) {
-        await playTrack(list[0].id);
+      const firstId = playbackQueue.startFromContext(
+        getCurrentQueue().map((t) => t.id),
+      );
+      if (firstId !== null) {
+        pendingRepeatTrackId = null;
+        await playTrack(firstId);
       }
     }
   } catch (err) {
@@ -1291,20 +1488,70 @@ async function togglePlayPause(): Promise<void> {
   }
 }
 
-async function playAdjacentTrack(
-  delta: 1 | -1,
+async function handleNextTrack(
+  reason: "auto" | "manual",
   fromTrackId?: number,
 ): Promise<void> {
-  const list = getCurrentQueue();
-  if (list.length === 0) return;
-
   const refId = fromTrackId ?? state.player.track_id;
-  const currentIdx = list.findIndex((t) => t.id === refId);
-  const nextIdx =
-    currentIdx === -1 ? 0 : (currentIdx + delta + list.length) % list.length;
+  const decision = playbackQueue.next(
+    reason,
+    refId,
+    getCurrentQueue().map((t) => t.id),
+  );
 
+  if (decision.action === "stop") {
+    pendingRepeatTrackId = null;
+    if (reason === "manual" && state.player.track_id !== null) {
+      try {
+        await stopPlayback();
+      } catch (err) {
+        showNotice(t("notice.switchError", { err: String(err) }), "error");
+      }
+    }
+    return;
+  }
+
+  if (decision.action === "repeat-one") {
+    pendingRepeatTrackId = decision.trackId;
+    pendingRepeatUntil = Date.now() + 2500;
+    try {
+      await playTrack(decision.trackId);
+    } catch (err) {
+      pendingRepeatTrackId = null;
+      showNotice(t("notice.switchError", { err: String(err) }), "error");
+    }
+    return;
+  }
+
+  pendingRepeatTrackId = null;
   try {
-    await playTrack(list[nextIdx].id);
+    await playTrack(decision.trackId);
+  } catch (err) {
+    showNotice(t("notice.switchError", { err: String(err) }), "error");
+  }
+}
+
+async function handlePrevTrack(): Promise<void> {
+  const decision = playbackQueue.prev(
+    state.player.position_sec,
+    state.player.track_id,
+    getCurrentQueue().map((t) => t.id),
+  );
+
+  if (decision.action === "noop") return;
+
+  if (decision.action === "restart") {
+    try {
+      await seekPlayback(0);
+    } catch (err) {
+      showNotice(t("notice.seekError", { err: String(err) }), "error");
+    }
+    return;
+  }
+
+  pendingRepeatTrackId = null;
+  try {
+    await playTrack(decision.trackId);
   } catch (err) {
     showNotice(t("notice.switchError", { err: String(err) }), "error");
   }
@@ -1327,6 +1574,12 @@ async function handleAddFolder(): Promise<void> {
     ]);
     state.status = status;
     state.tracks = tracks;
+    if (
+      state.playbackContext.kind === "library" &&
+      playbackQueue.originalQueue.length > 0
+    ) {
+      playbackQueue.reconcileContext(getCurrentQueue().map((t) => t.id));
+    }
 
     const errSuffix =
       summary.skipped_errors > 0
@@ -1353,9 +1606,11 @@ async function handleAddFolder(): Promise<void> {
 async function handleRemoveTrack(trackId: number): Promise<void> {
   try {
     if (state.player.track_id === trackId) {
+      pendingRepeatTrackId = null;
       await stopPlayback();
     }
     await removeTrack(trackId);
+    playbackQueue.removeTrack(trackId);
     state.tracks = state.tracks.filter((t) => t.id !== trackId);
     state.selectedPlaylistTracks = state.selectedPlaylistTracks.filter(
       (t) => t.id !== trackId,
@@ -1495,6 +1750,12 @@ async function handleRemoveTrackFromPlaylist(
 ): Promise<void> {
   try {
     await removeTrackFromPlaylist(playlistId, trackId);
+    if (
+      state.playbackContext.kind === "playlist" &&
+      state.playbackContext.playlistId === playlistId
+    ) {
+      playbackQueue.removeTrack(trackId);
+    }
     state.playlists = await getPlaylists();
     state.selectedPlaylistTracks = await getPlaylistTracks(playlistId);
     renderActiveTab();
@@ -1586,10 +1847,33 @@ async function init(): Promise<void> {
 
   await Promise.all([
     onPlayerState((next) => {
+      if (
+        next.track_id === null &&
+        pendingRepeatTrackId !== null &&
+        Date.now() < pendingRepeatUntil
+      ) {
+        return;
+      }
+
+      if (pendingRepeatTrackId !== null && next.track_id !== null) {
+        const isRepeatRestart = next.track_id === pendingRepeatTrackId;
+        pendingRepeatTrackId = null;
+        if (isRepeatRestart) {
+          state.player = next;
+          playbackQueue.syncCurrentTrack(next.track_id);
+          updatePlayerBar();
+          if (state.isLyricsOpen) {
+            syncLyricsHighlight(true);
+          }
+          return;
+        }
+      }
+
+      const trackChanged = state.player.track_id !== next.track_id;
       const activeChanged =
-        state.player.track_id !== next.track_id ||
-        state.player.is_playing !== next.is_playing;
+        trackChanged || state.player.is_playing !== next.is_playing;
       state.player = next;
+      playbackQueue.syncCurrentTrack(next.track_id);
       updatePlayerBar();
       if (
         activeChanged &&
@@ -1597,9 +1881,16 @@ async function init(): Promise<void> {
       ) {
         renderActiveTab();
       }
+      if (state.isLyricsOpen) {
+        if (trackChanged) {
+          void loadLyricsForCurrentTrack(false);
+        } else {
+          syncLyricsHighlight(false);
+        }
+      }
     }),
     onTrackEnded((payload) => {
-      void playAdjacentTrack(1, payload.track_id);
+      void handleNextTrack("auto", payload.track_id);
     }),
     onTrackStatsUpdated((payload) => {
       for (const list of [state.tracks, state.selectedPlaylistTracks]) {
@@ -1627,6 +1918,12 @@ async function init(): Promise<void> {
           ]);
           state.status = status;
           state.tracks = tracks;
+          if (
+            state.playbackContext.kind === "library" &&
+            playbackQueue.originalQueue.length > 0
+          ) {
+            playbackQueue.reconcileContext(getCurrentQueue().map((t) => t.id));
+          }
           renderHeader();
           if (state.activeTab === "library") {
             renderActiveTab();
@@ -1700,18 +1997,20 @@ async function init(): Promise<void> {
   ]);
 
   try {
-    const [status, tracks, playlists, recs, playerState] = await Promise.all([
+    const [status, tracks, playlists, recs, playerState, eqState] = await Promise.all([
       getAppStatus(),
       getLibraryTracks(),
       getPlaylists(),
       getRecommendations(),
       getPlayerState(),
+      getEqState(),
     ]);
     state.status = status;
     state.tracks = tracks;
     state.playlists = playlists;
     state.recommendations = recs;
     state.player = playerState;
+    state.eqState = eqState;
     if (playlists.length > 0) {
       state.selectedPlaylistId = playlists[0].id;
       state.selectedPlaylistTracks = await getPlaylistTracks(playlists[0].id);
@@ -1723,6 +2022,682 @@ async function init(): Promise<void> {
   renderHeader();
   renderActiveTab();
   updatePlayerBar();
+  renderLyricsPanel();
+  updateEqButtonIndicator();
+}
+
+function formatFreqLabel(freq: number): string {
+  if (freq >= 1000) {
+    const k = freq / 1000;
+    return Number.isInteger(k) ? `${k}k` : `${k.toFixed(1)}k`;
+  }
+  return `${Math.round(freq)}`;
+}
+
+function formatDbLabel(db: number): string {
+  const rounded = Math.round(db * 10) / 10;
+  return `${rounded > 0 ? "+" : ""}${rounded.toFixed(1)}`;
+}
+
+function computeEffectivePreamp(eq: EqState): number {
+  if (eq.auto_preamp) {
+    const maxBoost = eq.bands
+      .filter((b) => b.enabled)
+      .reduce((acc, b) => Math.max(acc, Math.max(0, b.gain_db)), 0);
+    return Math.max(-18, Math.min(0, -maxBoost));
+  }
+  return Math.max(-12, Math.min(6, eq.preamp_db));
+}
+
+function updateEqButtonIndicator(): void {
+  const btn = document.getElementById("eq-toggle-btn");
+  if (!btn) return;
+  btn.classList.toggle("is-active", state.isEqOpen);
+  btn.classList.toggle("is-enabled", Boolean(state.eqState?.enabled));
+}
+
+function updateEqPreampReadoutDom(): void {
+  if (!state.eqState) return;
+  const valEl = document.getElementById("eq-preamp-val");
+  if (valEl) {
+    valEl.textContent = `${formatDbLabel(computeEffectivePreamp(state.eqState))} dB`;
+  }
+}
+
+function pushEqStateNow(): void {
+  if (!state.eqState) return;
+  if (eqSyncTimer !== null) {
+    window.clearTimeout(eqSyncTimer);
+    eqSyncTimer = null;
+  }
+  const snapshot = structuredClone(state.eqState);
+  void setEqState(snapshot).catch((e) =>
+    showNotice(t("notice.eqError", { err: String(e) }), "error"),
+  );
+}
+
+function pushEqStateThrottled(): void {
+  if (!state.eqState) return;
+  if (eqSyncTimer !== null) return;
+  eqSyncTimer = window.setTimeout(() => {
+    eqSyncTimer = null;
+    if (!state.eqState) return;
+    const snapshot = structuredClone(state.eqState);
+    void setEqState(snapshot).catch((e) =>
+      showNotice(t("notice.eqError", { err: String(e) }), "error"),
+    );
+  }, 30);
+}
+
+function buildSimpleBandsFromExisting(existing: EqBand[]): EqBand[] {
+  return EQ_SIMPLE_FREQS.map((freq, idx) => {
+    const matched = existing.find((b) => Math.abs(b.freq - freq) / freq < 0.15);
+    return {
+      id: `b${idx + 1}`,
+      enabled: matched ? matched.enabled : true,
+      filter_type: "peaking",
+      freq,
+      gain_db: matched ? matched.gain_db : 0,
+      q: 1.41,
+    };
+  });
+}
+
+function renderEqPopover(): void {
+  updateEqButtonIndicator();
+  const host = document.getElementById("eq-host");
+  if (!host) return;
+
+  if (!state.isEqOpen || !state.eqState) {
+    host.innerHTML = "";
+    return;
+  }
+
+  const eq = state.eqState;
+  const effPreamp = computeEffectivePreamp(eq);
+  const presetVal = eq.active_preset ?? "custom";
+
+  const presetOptions = [
+    ["flat", t("eq.presetFlat")],
+    ["rock", t("eq.presetRock")],
+    ["electronic", t("eq.presetElectronic")],
+    ["bass_boost", t("eq.presetBassBoost")],
+    ["vocal", t("eq.presetVocal")],
+    ["custom", t("eq.presetCustom")],
+  ]
+    .map(
+      ([val, label]) =>
+        `<option value="${val}" ${presetVal === val ? "selected" : ""}>${escapeHtml(label)}</option>`,
+    )
+    .join("");
+
+  let bodyHtml = "";
+  if (eq.mode === "simple") {
+    const cols = eq.bands
+      .map(
+        (band, idx) => `
+          <div class="eq-band-col">
+            <span class="eq-band-db" data-eq-db="${idx}">${escapeHtml(formatDbLabel(band.gain_db))}</span>
+            <div class="eq-vslider-wrap">
+              <input
+                class="eq-vslider"
+                type="range"
+                min="-12"
+                max="12"
+                step="0.5"
+                value="${band.gain_db}"
+                data-eq-idx="${idx}"
+                aria-label="${escapeHtml(formatFreqLabel(band.freq))} Hz"
+              />
+            </div>
+            <span class="eq-band-freq">${escapeHtml(formatFreqLabel(band.freq))}</span>
+          </div>
+        `,
+      )
+      .join("");
+    bodyHtml = `<div class="eq-graphic-grid">${cols}</div>`;
+  } else {
+    const rows = eq.bands
+      .map(
+        (band, idx) => `
+          <tr data-eq-row="${idx}">
+            <td>
+              <input type="checkbox" data-eq-field="enabled" data-eq-idx="${idx}" ${band.enabled ? "checked" : ""} />
+            </td>
+            <td>
+              <select class="eq-param-select" data-eq-field="filter_type" data-eq-idx="${idx}">
+                <option value="low_shelf" ${band.filter_type === "low_shelf" ? "selected" : ""}>${escapeHtml(t("eq.typeLowShelf"))}</option>
+                <option value="peaking" ${band.filter_type === "peaking" ? "selected" : ""}>${escapeHtml(t("eq.typePeaking"))}</option>
+                <option value="high_shelf" ${band.filter_type === "high_shelf" ? "selected" : ""}>${escapeHtml(t("eq.typeHighShelf"))}</option>
+              </select>
+            </td>
+            <td>
+              <input class="eq-param-num" type="number" min="20" max="20000" step="1" value="${Math.round(band.freq)}" data-eq-field="freq" data-eq-idx="${idx}" />
+            </td>
+            <td>
+              <input class="eq-param-num" type="number" min="-12" max="12" step="0.5" value="${band.gain_db}" data-eq-field="gain_db" data-eq-idx="${idx}" />
+            </td>
+            <td>
+              <input class="eq-param-num" type="number" min="0.3" max="10" step="0.1" value="${Number(band.q.toFixed(2))}" data-eq-field="q" data-eq-idx="${idx}" />
+            </td>
+            <td>
+              <button class="btn-icon-danger" type="button" data-eq-remove="${idx}" title="${escapeHtml(t("eq.removeBand"))}" ${eq.bands.length <= 1 ? "disabled" : ""}>✕</button>
+            </td>
+          </tr>
+        `,
+      )
+      .join("");
+
+    bodyHtml = `
+      <div class="eq-param-wrap">
+        <table class="eq-param-table">
+          <thead>
+            <tr>
+              <th style="width: 28px"></th>
+              <th style="width: 112px" class="has-help" title="${escapeHtml(t("eq.colTypeTooltip"))}">${escapeHtml(t("eq.colType"))}</th>
+              <th class="has-help" title="${escapeHtml(t("eq.colFreqTooltip"))}">${escapeHtml(t("eq.colFreq"))}</th>
+              <th class="has-help" title="${escapeHtml(t("eq.colGainTooltip"))}">${escapeHtml(t("eq.colGain"))}</th>
+              <th class="has-help" title="${escapeHtml(t("eq.colQTooltip"))}">${escapeHtml(t("eq.colQ"))}</th>
+              <th style="width: 32px"></th>
+            </tr>
+          </thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>
+      <div class="eq-param-footer">
+        <button id="eq-add-band-btn" class="btn-secondary" type="button" ${eq.bands.length >= EQ_MAX_BANDS ? "disabled" : ""}>${escapeHtml(t("eq.addBand"))}</button>
+        <span class="eq-max-hint">${eq.bands.length} / ${EQ_MAX_BANDS}</span>
+      </div>
+    `;
+  }
+
+  host.innerHTML = `
+    <div id="eq-popover" class="eq-popover" role="dialog" aria-label="${escapeHtml(t("eq.ariaLabel"))}">
+      <div class="eq-header">
+        <div class="eq-header-left">
+          <span class="eq-title">${escapeHtml(t("eq.title"))}</span>
+          <label class="eq-switch ${eq.enabled ? "is-on" : ""}" title="${escapeHtml(t("eq.enabledTooltip"))}">
+            <input id="eq-enabled-toggle" type="checkbox" ${eq.enabled ? "checked" : ""} />
+            <span>${escapeHtml(eq.enabled ? t("eq.on") : t("eq.off"))}</span>
+          </label>
+          <div class="eq-segmented" role="group">
+            <button class="eq-seg-btn ${eq.mode === "simple" ? "active" : ""}" type="button" data-eq-mode="simple" title="${escapeHtml(t("eq.modeSimpleTooltip"))}">${escapeHtml(t("eq.modeSimple"))}</button>
+            <button class="eq-seg-btn ${eq.mode === "parametric" ? "active" : ""}" type="button" data-eq-mode="parametric" title="${escapeHtml(t("eq.modeParametricTooltip"))}">${escapeHtml(t("eq.modeParametric"))}</button>
+          </div>
+        </div>
+        <div class="eq-header-right">
+          <select id="eq-preset-select" class="eq-preset-select" title="${escapeHtml(t("eq.presetTooltip"))}">${presetOptions}</select>
+          <button id="eq-close-btn" class="btn-icon" type="button" title="${escapeHtml(t("common.closeEsc"))}" aria-label="${escapeHtml(t("common.close"))}">✕</button>
+        </div>
+      </div>
+      <div class="eq-preamp-bar">
+        <div class="eq-preamp-control" title="${escapeHtml(t("eq.preampTooltip"))}">
+          <span>${escapeHtml(t("eq.preamp"))}</span>
+          <input
+            id="eq-preamp-slider"
+            class="range-slider eq-preamp-slider"
+            type="range"
+            min="-12"
+            max="6"
+            step="0.5"
+            value="${eq.preamp_db}"
+            ${eq.auto_preamp ? "disabled" : ""}
+            style="--progress: ${Math.round(((eq.preamp_db + 12) / 18) * 100)}%"
+          />
+          <span id="eq-preamp-val" class="eq-preamp-val">${escapeHtml(formatDbLabel(effPreamp))} dB</span>
+        </div>
+        <div class="eq-preamp-actions">
+          <label class="eq-auto-label" title="${escapeHtml(t("eq.autoPreampTooltip"))}">
+            <input id="eq-auto-preamp" type="checkbox" ${eq.auto_preamp ? "checked" : ""} />
+            <span>${escapeHtml(t("eq.autoPreamp"))}</span>
+          </label>
+          <button id="eq-reset-btn" class="btn-secondary eq-reset-btn" type="button" title="${escapeHtml(t("eq.resetTooltip"))}">${escapeHtml(t("eq.reset"))}</button>
+        </div>
+      </div>
+      <div class="eq-body ${eq.enabled ? "" : "is-bypassed"}">${bodyHtml}</div>
+      <div class="eq-hint-bar">${escapeHtml(eq.mode === "simple" ? t("eq.hintSimple") : t("eq.hintParametric"))}</div>
+    </div>
+  `;
+
+  document.getElementById("eq-popover")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+  });
+
+  document.getElementById("eq-close-btn")?.addEventListener("click", () => {
+    state.isEqOpen = false;
+    renderEqPopover();
+  });
+
+  document.getElementById("eq-enabled-toggle")?.addEventListener("change", (ev) => {
+    if (!state.eqState) return;
+    state.eqState.enabled = (ev.target as HTMLInputElement).checked;
+    pushEqStateNow();
+    renderEqPopover();
+  });
+
+  host.querySelectorAll<HTMLButtonElement>("[data-eq-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (!state.eqState) return;
+      const mode = btn.dataset.eqMode as EqMode;
+      if (mode === state.eqState.mode) return;
+      state.eqState.mode = mode;
+      if (mode === "simple") {
+        state.eqState.bands = buildSimpleBandsFromExisting(state.eqState.bands);
+      }
+      pushEqStateNow();
+      renderEqPopover();
+    });
+  });
+
+  document.getElementById("eq-preset-select")?.addEventListener("change", (ev) => {
+    if (!state.eqState) return;
+    const preset = (ev.target as HTMLSelectElement).value;
+    const curve = EQ_PRESETS[preset];
+    if (!curve) return;
+    state.eqState.active_preset = preset;
+    state.eqState.bands = EQ_SIMPLE_FREQS.map((freq, idx) => ({
+      id: `b${idx + 1}`,
+      enabled: true,
+      filter_type: "peaking",
+      freq,
+      gain_db: curve[idx],
+      q: 1.41,
+    }));
+    pushEqStateNow();
+    renderEqPopover();
+  });
+
+  const preampSlider = document.getElementById("eq-preamp-slider") as HTMLInputElement | null;
+  preampSlider?.addEventListener("input", () => {
+    if (!state.eqState) return;
+    const val = Number(preampSlider.value);
+    state.eqState.preamp_db = val;
+    preampSlider.style.setProperty("--progress", `${Math.round(((val + 12) / 18) * 100)}%`);
+    updateEqPreampReadoutDom();
+    pushEqStateThrottled();
+  });
+
+  document.getElementById("eq-auto-preamp")?.addEventListener("change", (ev) => {
+    if (!state.eqState) return;
+    state.eqState.auto_preamp = (ev.target as HTMLInputElement).checked;
+    pushEqStateNow();
+    renderEqPopover();
+  });
+
+  document.getElementById("eq-reset-btn")?.addEventListener("click", () => {
+    void resetEq()
+      .then((next) => {
+        state.eqState = next;
+        renderEqPopover();
+      })
+      .catch((e) => showNotice(t("notice.eqError", { err: String(e) }), "error"));
+  });
+
+  host.querySelectorAll<HTMLInputElement>(".eq-vslider[data-eq-idx]").forEach((slider) => {
+    slider.addEventListener("input", () => {
+      if (!state.eqState) return;
+      const idx = Number(slider.dataset.eqIdx);
+      const val = Number(slider.value);
+      const band = state.eqState.bands[idx];
+      if (!band || !Number.isFinite(val)) return;
+      band.gain_db = val;
+      state.eqState.active_preset = null;
+      const presetSel = document.getElementById("eq-preset-select") as HTMLSelectElement | null;
+      if (presetSel) presetSel.value = "custom";
+      const label = host.querySelector<HTMLElement>(`[data-eq-db="${idx}"]`);
+      if (label) label.textContent = formatDbLabel(val);
+      updateEqPreampReadoutDom();
+      pushEqStateThrottled();
+    });
+  });
+
+  host.querySelectorAll<HTMLInputElement | HTMLSelectElement>("[data-eq-field]").forEach((el) => {
+    const evt = el instanceof HTMLSelectElement || el.type === "checkbox" ? "change" : "input";
+    el.addEventListener(evt, () => {
+      if (!state.eqState) return;
+      const idx = Number(el.dataset.eqIdx);
+      const field = el.dataset.eqField;
+      const band = state.eqState.bands[idx];
+      if (!band || !field) return;
+
+      if (field === "enabled" && el instanceof HTMLInputElement) {
+        band.enabled = el.checked;
+      } else if (field === "filter_type" && el instanceof HTMLSelectElement) {
+        band.filter_type = el.value as EqFilterType;
+      } else if (field === "freq" && el instanceof HTMLInputElement) {
+        const v = Number(el.value);
+        if (!Number.isFinite(v)) return;
+        band.freq = Math.max(20, Math.min(20000, v));
+      } else if (field === "gain_db" && el instanceof HTMLInputElement) {
+        const v = Number(el.value);
+        if (!Number.isFinite(v)) return;
+        band.gain_db = Math.max(-12, Math.min(12, v));
+      } else if (field === "q" && el instanceof HTMLInputElement) {
+        const v = Number(el.value);
+        if (!Number.isFinite(v)) return;
+        band.q = Math.max(0.3, Math.min(10, v));
+      }
+
+      state.eqState.active_preset = null;
+      const presetSel = document.getElementById("eq-preset-select") as HTMLSelectElement | null;
+      if (presetSel) presetSel.value = "custom";
+      updateEqPreampReadoutDom();
+      pushEqStateThrottled();
+    });
+  });
+
+  host.querySelectorAll<HTMLButtonElement>("[data-eq-remove]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (!state.eqState || state.eqState.bands.length <= 1) return;
+      const idx = Number(btn.dataset.eqRemove);
+      state.eqState.bands.splice(idx, 1);
+      state.eqState.active_preset = null;
+      pushEqStateNow();
+      renderEqPopover();
+    });
+  });
+
+  document.getElementById("eq-add-band-btn")?.addEventListener("click", () => {
+    if (!state.eqState || state.eqState.bands.length >= EQ_MAX_BANDS) return;
+    state.eqState.bands.push({
+      id: `p_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+      enabled: true,
+      filter_type: "peaking",
+      freq: 1000,
+      gain_db: 0,
+      q: 1.41,
+    });
+    state.eqState.active_preset = null;
+    pushEqStateNow();
+    renderEqPopover();
+  });
+}
+
+function getLyricsSourceLabel(source: string): string {
+  switch (source) {
+    case "local_lrc":
+      return t("lyrics.sourceLocal");
+    case "imported_lrc":
+      return t("lyrics.sourceImported");
+    case "lrclib":
+    case "lrclib_instrumental":
+      return t("lyrics.sourceLrclib");
+    default:
+      return "";
+  }
+}
+
+async function loadLyricsForCurrentTrack(forceRefresh: boolean): Promise<void> {
+  const trackId = state.player.track_id;
+  const seq = ++lyricsRequestSeq;
+
+  if (trackId === null) {
+    state.lyricsTrackId = null;
+    state.lyricsData = null;
+    state.isLoadingLyrics = false;
+    state.lyricsError = null;
+    state.activeLyricIndex = -1;
+    renderLyricsPanel();
+    return;
+  }
+
+  state.lyricsTrackId = trackId;
+  state.isLoadingLyrics = true;
+  state.lyricsError = null;
+  state.activeLyricIndex = -1;
+  if (forceRefresh || state.lyricsData?.track_id !== trackId) {
+    state.lyricsData = null;
+  }
+  lyricsUserScrollUntil = 0;
+  renderLyricsPanel();
+
+  try {
+    const data = await getLyrics(trackId, forceRefresh);
+    if (seq !== lyricsRequestSeq || state.player.track_id !== trackId) return;
+    state.lyricsData = data;
+    state.lyricsError = null;
+  } catch (err) {
+    if (seq !== lyricsRequestSeq || state.player.track_id !== trackId) return;
+    state.lyricsData = null;
+    state.lyricsError = String(err);
+  } finally {
+    if (seq === lyricsRequestSeq) {
+      state.isLoadingLyrics = false;
+      renderLyricsPanel();
+      syncLyricsHighlight(true);
+    }
+  }
+}
+
+async function handleImportLrcForCurrentTrack(): Promise<void> {
+  const trackId = state.player.track_id;
+  if (trackId === null) return;
+  try {
+    const filePath = await pickLrcFile();
+    if (!filePath) return;
+    const data = await importLrcFile(trackId, filePath);
+    if (state.player.track_id !== trackId) return;
+    state.lyricsTrackId = trackId;
+    state.lyricsData = data;
+    state.lyricsError = null;
+    state.activeLyricIndex = -1;
+    lyricsUserScrollUntil = 0;
+    renderLyricsPanel();
+    syncLyricsHighlight(true);
+    showNotice(t("notice.lrcImported"), "success");
+  } catch (err) {
+    showNotice(t("notice.lrcError", { err: String(err) }), "error");
+  }
+}
+
+function syncLyricsHighlight(forceScroll: boolean): void {
+  if (!state.isLyricsOpen || !state.lyricsData) return;
+  if (state.lyricsTrackId !== state.player.track_id) return;
+  const synced = state.lyricsData.synced;
+  if (synced.length === 0) return;
+
+  const posMs = state.player.position_sec * 1000 + 150;
+  let nextIdx = -1;
+  for (let i = 0; i < synced.length; i += 1) {
+    if (synced[i].time_ms <= posMs) {
+      nextIdx = i;
+    } else {
+      break;
+    }
+  }
+
+  if (nextIdx === state.activeLyricIndex && !forceScroll) return;
+  state.activeLyricIndex = nextIdx;
+
+  const body = document.querySelector<HTMLElement>(".lyrics-body");
+  if (!body) return;
+
+  body.querySelectorAll<HTMLElement>(".lyrics-line[data-idx]").forEach((el) => {
+    const idx = Number(el.dataset.idx);
+    el.classList.toggle("is-active", idx === nextIdx);
+    el.classList.toggle("is-past", nextIdx >= 0 && idx < nextIdx);
+  });
+
+  if (nextIdx >= 0 && (forceScroll || Date.now() >= lyricsUserScrollUntil)) {
+    const activeEl = body.querySelector<HTMLElement>(`.lyrics-line[data-idx="${nextIdx}"]`);
+    if (activeEl) {
+      const centeredTop =
+        activeEl.offsetTop - body.clientHeight * 0.35 + activeEl.offsetHeight / 2;
+      const maxSafeTop = activeEl.offsetTop - 12;
+      const targetTop = Math.max(0, Math.min(centeredTop, maxSafeTop));
+      lyricsProgrammaticScrollUntil = Date.now() + (forceScroll ? 150 : 750);
+      body.scrollTo({
+        top: targetTop,
+        behavior: forceScroll ? "auto" : "smooth",
+      });
+    }
+  }
+}
+
+function renderLyricsPanel(): void {
+  const panel = document.getElementById("lyrics-panel");
+  const toggleBtn = document.getElementById("lyrics-toggle-btn");
+  if (toggleBtn) {
+    toggleBtn.classList.toggle("is-active", state.isLyricsOpen);
+  }
+  if (!panel) return;
+
+  panel.hidden = !state.isLyricsOpen;
+  panel.setAttribute("aria-label", t("lyrics.panelAria"));
+  if (!state.isLyricsOpen) {
+    return;
+  }
+
+  const activeTrack = getActiveTrack();
+  const sourceLabel =
+    state.lyricsData && state.lyricsData.found
+      ? getLyricsSourceLabel(state.lyricsData.source)
+      : "";
+  const hasSynced =
+    !state.isLoadingLyrics &&
+    !state.lyricsError &&
+    Boolean(state.lyricsData?.found && state.lyricsData.synced.length > 0);
+
+  const actionsHtml = activeTrack
+    ? `
+      <button id="lyrics-import-btn" class="btn-icon" title="${escapeHtml(t("lyrics.importTooltip"))}" aria-label="${escapeHtml(t("lyrics.importTooltip"))}">＋</button>
+      <button id="lyrics-retry-icon-btn" class="btn-icon" title="${escapeHtml(t("lyrics.retryTooltip"))}" aria-label="${escapeHtml(t("lyrics.retryTooltip"))}" ${state.isLoadingLyrics ? "disabled" : ""}>↻</button>
+    `
+    : "";
+
+  let bodyHtml = "";
+  if (!activeTrack) {
+    bodyHtml = `
+      <div class="lyrics-empty">
+        <h4>${escapeHtml(t("lyrics.noTrackTitle"))}</h4>
+        <p>${escapeHtml(t("lyrics.noTrackDesc"))}</p>
+      </div>
+    `;
+  } else if (state.isLoadingLyrics) {
+    bodyHtml = `
+      <div class="lyrics-empty">
+        <p>${escapeHtml(t("lyrics.loading"))}</p>
+      </div>
+    `;
+  } else if (state.lyricsError) {
+    bodyHtml = `
+      <div class="lyrics-empty">
+        <h4>${escapeHtml(t("lyrics.notFoundTitle"))}</h4>
+        <p>${escapeHtml(t("notice.lyricsError", { err: state.lyricsError }))}</p>
+        <div class="lyrics-empty-actions">
+          <button id="lyrics-pick-lrc-btn" class="btn-primary">${escapeHtml(t("lyrics.pickLrcBtn"))}</button>
+          <button id="lyrics-retry-btn" class="btn-secondary">${escapeHtml(t("lyrics.retryBtn"))}</button>
+        </div>
+      </div>
+    `;
+  } else if (!state.lyricsData || !state.lyricsData.found) {
+    bodyHtml = `
+      <div class="lyrics-empty">
+        <h4>${escapeHtml(t("lyrics.notFoundTitle"))}</h4>
+        <p>${escapeHtml(t("lyrics.notFoundDesc"))}</p>
+        <div class="lyrics-empty-actions">
+          <button id="lyrics-pick-lrc-btn" class="btn-primary">${escapeHtml(t("lyrics.pickLrcBtn"))}</button>
+          <button id="lyrics-retry-btn" class="btn-secondary">${escapeHtml(t("lyrics.retryBtn"))}</button>
+        </div>
+      </div>
+    `;
+  } else if (state.lyricsData.instrumental) {
+    bodyHtml = `
+      <div class="lyrics-empty">
+        <h4>${escapeHtml(t("lyrics.instrumentalTitle"))}</h4>
+        <p>${escapeHtml(t("lyrics.instrumentalDesc"))}</p>
+        <div class="lyrics-empty-actions">
+          <button id="lyrics-pick-lrc-btn" class="btn-secondary">${escapeHtml(t("lyrics.pickLrcBtn"))}</button>
+          <button id="lyrics-retry-btn" class="btn-secondary">${escapeHtml(t("lyrics.retryBtn"))}</button>
+        </div>
+      </div>
+    `;
+  } else if (state.lyricsData.synced.length > 0) {
+    const linesHtml = state.lyricsData.synced
+      .map((line, idx) => {
+        const isActive = idx === state.activeLyricIndex;
+        const isPast = state.activeLyricIndex >= 0 && idx < state.activeLyricIndex;
+        const cls = isActive ? "is-active" : isPast ? "is-past" : "";
+        return `<button class="lyrics-line ${cls}" type="button" data-idx="${idx}" data-time-ms="${line.time_ms}">${escapeHtml(line.text)}</button>`;
+      })
+      .join("");
+    bodyHtml = `<div class="lyrics-lines">${linesHtml}</div>`;
+  } else if (state.lyricsData.plain) {
+    bodyHtml = `<div class="lyrics-plain">${escapeHtml(state.lyricsData.plain)}</div>`;
+  }
+
+  panel.innerHTML = `
+    <div class="lyrics-header">
+      <div class="lyrics-header-meta">
+        <div class="lyrics-header-title">${escapeHtml(t("lyrics.panelTitle"))}</div>
+        ${
+          activeTrack
+            ? `
+              <div class="lyrics-track-title" title="${escapeHtml(activeTrack.title)}">${escapeHtml(activeTrack.title)}</div>
+              <div class="lyrics-track-sub" title="${escapeHtml(formatArtistDisplay(activeTrack.artist))}">${escapeHtml(formatArtistDisplay(activeTrack.artist))}</div>
+              ${sourceLabel ? `<div class="lyrics-source">${escapeHtml(sourceLabel)}</div>` : ""}
+            `
+            : ""
+        }
+      </div>
+      <div class="lyrics-header-actions">
+        ${actionsHtml}
+        <button id="lyrics-close-btn" class="btn-icon" title="${escapeHtml(t("common.closeEsc"))}" aria-label="${escapeHtml(t("common.close"))}">✕</button>
+      </div>
+    </div>
+    ${hasSynced ? `<div class="lyrics-hint">${escapeHtml(t("lyrics.seekHint"))}</div>` : ""}
+    <div class="lyrics-body">${bodyHtml}</div>
+  `;
+
+  document.getElementById("lyrics-close-btn")?.addEventListener("click", () => {
+    state.isLyricsOpen = false;
+    renderLyricsPanel();
+  });
+  document.getElementById("lyrics-import-btn")?.addEventListener("click", () => {
+    void handleImportLrcForCurrentTrack();
+  });
+  document.getElementById("lyrics-pick-lrc-btn")?.addEventListener("click", () => {
+    void handleImportLrcForCurrentTrack();
+  });
+  document.getElementById("lyrics-retry-icon-btn")?.addEventListener("click", () => {
+    void loadLyricsForCurrentTrack(true);
+  });
+  document.getElementById("lyrics-retry-btn")?.addEventListener("click", () => {
+    void loadLyricsForCurrentTrack(true);
+  });
+
+  const bodyEl = panel.querySelector<HTMLElement>(".lyrics-body");
+  if (bodyEl) {
+    const pauseAutoScroll = (): void => {
+      lyricsUserScrollUntil = Date.now() + LYRICS_MANUAL_SCROLL_PAUSE_MS;
+    };
+    bodyEl.addEventListener("wheel", pauseAutoScroll, { passive: true });
+    bodyEl.addEventListener("touchstart", pauseAutoScroll, { passive: true });
+    bodyEl.addEventListener("pointerdown", pauseAutoScroll, { passive: true });
+    bodyEl.addEventListener(
+      "scroll",
+      () => {
+        if (Date.now() >= lyricsProgrammaticScrollUntil) {
+          pauseAutoScroll();
+        }
+      },
+      { passive: true },
+    );
+  }
+
+  panel.querySelectorAll<HTMLButtonElement>(".lyrics-line[data-time-ms]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const timeMs = Number(btn.dataset.timeMs);
+      if (!Number.isFinite(timeMs)) return;
+      lyricsUserScrollUntil = 0;
+      const targetSec = Math.max(0, timeMs / 1000);
+      state.player.position_sec = targetSec;
+      syncLyricsHighlight(true);
+      void seekPlayback(targetSec).catch((e) =>
+        showNotice(t("notice.seekError", { err: String(e) }), "error"),
+      );
+    });
+  });
 }
 
 async function refreshAiPromptPreviewOnly(count: number): Promise<void> {

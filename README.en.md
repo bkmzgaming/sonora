@@ -25,7 +25,7 @@ Local tracks play natively without blocking the UI, while music discovery suppor
 
 ## Installation
 
-Download the latest Windows installer from the [**Releases**](https://github.com/bkmzgaming/sonora/releases) page and run `Sonora_0.1.0_x64-setup.exe`. No Rust or Node.js installation is required.
+Download the latest Windows installer from the [**Releases**](https://github.com/bkmzgaming/sonora/releases) page and run `Sonora_0.2.0_x64-setup.exe`. No Rust or Node.js installation is required.
 
 *(Sonora uses the system **Microsoft Edge WebView2 Runtime**, which is pre-installed on most Windows 10/11 machines.)*
 
@@ -39,10 +39,19 @@ Download the latest Windows installer from the [**Releases**](https://github.com
   - Filename noise cleanup (bitrates like `320K`, site domains, trailing numeric IDs, empty brackets, `(with ...)` / `(feat. ...)` tails) and optional MusicBrainz tag resolution.
   - Background folder watcher (every 15 seconds) automatically picks up newly added audio files.
 
-- **Isolated audio engine**
-  - Powered by `rodio` on a dedicated OS thread (`std::thread::spawn`) communicating via `crossbeam-channel`.
-  - Play/pause, seek, next/previous track, and volume control with mute toggle.
+- **Isolated audio engine & queue**
+  - Powered by `rodio` / `cpal` on a dedicated OS thread (`std::thread::spawn`) with an enlarged output buffer (`4096` frames), `128 KB` file read buffering, Alt+Tab stutter protection, and `crossbeam-channel` control.
+  - Automatic default output device hot-swap (including Bluetooth headphones) preserving track, seek position, volume, pause state, and EQ settings.
+  - Full **Shuffle** (Fisher–Yates) and **Repeat** (`off` / `all` / `one`) modes, seek, volume with mute toggle, persisted in `localStorage`.
   - Automatic listening stats: `play_count` (`> 70%` played) and `skip_count` (`< 20%` skipped).
+
+- **Synced Lyrics**
+  - Checks local `.lrc` files adjacent to audio tracks and falls back to the free **LRCLIB API** (no API keys) with SQLite caching (`lyrics_cache`).
+  - Side panel with active-line highlight, smooth autoscroll (3s pause on manual scroll), click-to-seek, `.lrc` file import, and manual retry.
+
+- **Hybrid Equalizer**
+  - Built-in zero-dependency `f64` biquad DSP engine: **Simple (10-band)** and **Parametric (up to 16 bands)** with `Auto-Preamp`, soft-knee limiter, zero-CPU bypass, and presets (`Flat`, `Rock`, `Electronic`, `Bass Boost`, `Vocal`).
+  - Updates live without clicks and persists in SQLite (`app_settings`).
 
 - **Playlists & CSV import**
   - Create, rename, and delete playlists; add or remove tracks.
@@ -96,7 +105,7 @@ Download the latest Windows installer from the [**Releases**](https://github.com
 | Database | `rusqlite 0.32` (SQLite `bundled`, `WAL` mode) |
 | HTTP | `reqwest 0.12` (`rustls-tls`), `urlencoding` |
 | Frontend | Vite 6, TypeScript, vanilla HTML/CSS (graphite minimalist UI, no heavy frameworks) |
-| Windows packaging | NSIS installer (`Sonora_0.1.0_x64-setup.exe`) |
+| Windows packaging | NSIS installer (`Sonora_0.2.0_x64-setup.exe`) |
 
 ---
 
@@ -109,12 +118,16 @@ audio-discovery-player/
 ├── README.en.md                # English documentation
 ├── docs/
 │   └── screenshots/            # UI screenshots (RU + en/)
+├── build-sonora.bat            # Double-click build helper launcher
+├── scripts/
+│   └── build-sonora.ps1        # Interactive build menu (.exe / NSIS / tests)
 ├── index.html                  # Frontend entry point
 ├── package.json                # Vite / Tauri CLI scripts
 ├── src/
 │   ├── api.ts                  # Tauri command, dialog, and event wrappers
 │   ├── i18n.ts                 # Lightweight RU / EN dictionary
-│   ├── main.ts                 # Tabs, player bar, BYO-AI modals, event handlers
+│   ├── main.ts                 # Tabs, player bar, lyrics, EQ, BYO-AI modals
+│   ├── queue.ts                # Playback queue logic (Shuffle / Repeat)
 │   ├── styles.css              # Graphite theme, grids, scrollbars, modals
 │   └── types.ts                # Shared TypeScript interfaces
 └── src-tauri/
@@ -128,7 +141,9 @@ audio-discovery-player/
         ├── commands.rs         # Tauri commands exposed to the frontend
         ├── models.rs           # Shared structs and event payloads
         ├── db.rs               # SQLite schema, CRUD, API cache, stats
-        ├── audio.rs            # Isolated rodio playback thread
+        ├── audio.rs            # Isolated playback thread (cpal + rodio, hot-swap)
+        ├── eq.rs               # Hybrid biquad equalizer with Auto-Preamp
+        ├── lyrics.rs           # Local .lrc + LRCLIB API & SQLite cache
         ├── scanner.rs          # Folder scanner, tags, cover cache
         ├── cleaner.rs          # Title/artist cleanup & Lucene query builder
         ├── listenbrainz.rs     # ListenBrainz + MusicBrainz client & scoring
@@ -167,7 +182,7 @@ npm run tauri -- build
 
 Build outputs:
 - Executable: `src-tauri/target/release/sonora.exe`
-- Windows installer: `src-tauri/target/release/bundle/nsis/Sonora_0.1.0_x64-setup.exe`
+- Windows installer: `src-tauri/target/release/bundle/nsis/Sonora_0.2.0_x64-setup.exe`
 
 ---
 

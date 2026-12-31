@@ -9,6 +9,7 @@
 /*.msi
 
 # Local logs, databases, env & OS files
+/CHANGELOG_LOCAL.txt
 *.db
 *.db-shm
 *.db-wal

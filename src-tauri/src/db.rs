@@ -9,6 +9,15 @@ use std::path::Path;
 use std::sync::Mutex;
 
 #[derive(Debug, Clone)]
+pub struct CachedLyrics {
+    pub track_id: i64,
+    pub plain_lyrics: Option<String>,
+    pub synced_lyrics: Option<String>,
+    pub source: String,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone)]
 pub struct NewRecommendation {
     pub artist: String,
     pub title: String,
@@ -637,6 +646,81 @@ impl Database {
         )?;
         Ok(rows > 0)
     }
+
+    pub fn get_lyrics_cache(
+        &self,
+        track_id: i64,
+    ) -> Result<Option<CachedLyrics>, rusqlite::Error> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        conn.query_row(
+            "SELECT track_id, plain_lyrics, synced_lyrics, source, updated_at
+             FROM lyrics_cache
+             WHERE track_id = ?1",
+            params![track_id],
+            |row| {
+                Ok(CachedLyrics {
+                    track_id: row.get(0)?,
+                    plain_lyrics: row.get(1)?,
+                    synced_lyrics: row.get(2)?,
+                    source: row.get(3)?,
+                    updated_at: row.get(4)?,
+                })
+            },
+        )
+        .optional()
+    }
+
+    pub fn upsert_lyrics_cache(
+        &self,
+        track_id: i64,
+        plain_lyrics: Option<&str>,
+        synced_lyrics: Option<&str>,
+        source: &str,
+        updated_at: i64,
+    ) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        conn.execute(
+            "INSERT INTO lyrics_cache (track_id, plain_lyrics, synced_lyrics, source, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(track_id) DO UPDATE SET
+                 plain_lyrics = excluded.plain_lyrics,
+                 synced_lyrics = excluded.synced_lyrics,
+                 source = excluded.source,
+                 updated_at = excluded.updated_at",
+            params![track_id, plain_lyrics, synced_lyrics, source, updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_lyrics_cache(&self, track_id: i64) -> Result<bool, rusqlite::Error> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let rows = conn.execute(
+            "DELETE FROM lyrics_cache WHERE track_id = ?1",
+            params![track_id],
+        )?;
+        Ok(rows > 0)
+    }
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>, rusqlite::Error> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        conn.query_row(
+            "SELECT value FROM app_settings WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        conn.execute(
+            "INSERT INTO app_settings (key, value)
+             VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
 }
 
 fn map_track_row(row: &rusqlite::Row<'_>) -> Result<Track, rusqlite::Error> {
@@ -708,6 +792,20 @@ fn init_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
             added_at INTEGER NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS lyrics_cache (
+            track_id INTEGER PRIMARY KEY,
+            plain_lyrics TEXT NULL,
+            synced_lyrics TEXT NULL,
+            source TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            FOREIGN KEY (track_id) REFERENCES tracks(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS app_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+
         CREATE INDEX IF NOT EXISTS idx_tracks_source_type ON tracks(source_type);
         CREATE INDEX IF NOT EXISTS idx_api_cache_expires ON api_cache(expires_at);
         ",
@@ -748,6 +846,8 @@ mod tests {
 
         for expected in [
             "api_cache",
+            "app_settings",
+            "lyrics_cache",
             "playlist_tracks",
             "playlists",
             "recommendations",

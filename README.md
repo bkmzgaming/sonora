@@ -25,7 +25,7 @@
 
 ## Установка
 
-Готовую сборку для Windows можно скачать на странице [**Releases**](https://github.com/bkmzgaming/sonora/releases) — запустите `Sonora_0.1.0_x64-setup.exe`, установка Rust или Node.js не требуется.
+Готовую сборку для Windows можно скачать на странице [**Releases**](https://github.com/bkmzgaming/sonora/releases) — запустите `Sonora_0.2.0_x64-setup.exe`, установка Rust или Node.js не требуется.
 
 *(Для работы интерфейса используется системный **Microsoft Edge WebView2 Runtime**, который обычно уже предустановлен в Windows 10/11.)*
 
@@ -39,10 +39,19 @@
   - Очистка «мусорных» имён файлов (битрейты `320K`, домены сайтов, числовые ID, пустые скобки, хвосты `(with ...)` / `(feat. ...)` и т.п.) и дораспознавание тегов через MusicBrainz.
   - Фоновый вотчер (каждые 15 секунд) автоматически подхватывает новые файлы из добавленных папок.
 
-- **Аудиодвижок**
-  - Воспроизведение на `rodio` в изолированном ОС-потоке (`std::thread::spawn`) с управлением через `crossbeam-channel`.
-  - Пауза, продолжение, перемотка, переключение треков и регулировка громкости с mute-кнопкой.
+- **Аудиодвижок и очередь**
+  - Воспроизведение на `rodio` / `cpal` в изолированном ОС-потоке (`std::thread::spawn`) с увеличенным буфером вывода (`4096` кадров) и чтения (`128 KB`), защитой от заиканий при `Alt+Tab` и управлением через `crossbeam-channel`.
+  - Автоматический hot-swap устройства вывода (включая Bluetooth-наушники) с сохранением трека, позиции, громкости, паузы и настроек эквалайзера.
+  - Полноценные режимы **Shuffle** (Fisher–Yates) и **Repeat** (`off` / `all` / `one`), перемотка, регулировка громкости с mute-кнопкой и сохранением в `localStorage`.
   - Автоматический учёт статистики: `play_count` (`> 70%` длительности) и `skip_count` (`< 20%`).
+
+- **Тексты песен (Synced Lyrics)**
+  - Поиск локальных `.lrc` файлов рядом с аудиофайлом и запрос к бесплатному **LRCLIB API** (без ключей) с кэшированием в SQLite (`lyrics_cache`).
+  - Боковая панель с подсветкой активной строки, плавным автоскроллом (пауза на 3 сек при ручной прокрутке), кликом по строке для перемотки, импортом `.lrc` и ручным повтором поиска.
+
+- **Гибридный эквалайзер**
+  - Встроенный DSP-движок (`f64` biquad) без внешних зависимостей: **Простой (10 полос)** и **Параметрический (до 16 полос)** с `Auto-Preamp`, мягким лимитером, zero-CPU bypass и пресетами (`Flat`, `Rock`, `Electronic`, `Bass Boost`, `Vocal`).
+  - Настройки применяются на лету без щелчков и сохраняются в SQLite (`app_settings`).
 
 - **Плейлисты и импорт CSV**
   - Создание, переименование, удаление плейлистов, добавление/удаление треков.
@@ -96,7 +105,7 @@
 | База данных | `rusqlite 0.32` (SQLite `bundled`, режим `WAL`) |
 | HTTP | `reqwest 0.12` (`rustls-tls`), `urlencoding` |
 | Frontend | Vite 6, TypeScript, HTML/CSS (минималистичная графитовая тема без тяжёлых UI-фреймворков) |
-| Сборка под Windows | NSIS installer (`Sonora_0.1.0_x64-setup.exe`) |
+| Сборка под Windows | NSIS installer (`Sonora_0.2.0_x64-setup.exe`) |
 
 ---
 
@@ -109,12 +118,16 @@ audio-discovery-player/
 ├── README.en.md                # Документация на английском
 ├── docs/
 │   └── screenshots/            # Скриншоты интерфейса (RU и en/)
+├── build-sonora.bat            # Лаунчер интерактивного скрипта сборки
+├── scripts/
+│   └── build-sonora.ps1        # Универсальное меню сборки (.exe / NSIS / тесты)
 ├── index.html                  # Точка входа фронтенда
 ├── package.json                # Скрипты Vite / Tauri CLI
 ├── src/
 │   ├── api.ts                  # Обёртки над Tauri-командами, диалогами и событиями
 │   ├── i18n.ts                 # Лёгкий словарь локализации RU / EN
-│   ├── main.ts                 # UI вкладок, плеера, модалок BYO-AI и обработчики событий
+│   ├── main.ts                 # UI вкладок, плеера, текстов, EQ, модалок BYO-AI
+│   ├── queue.ts                # Логика очереди воспроизведения (Shuffle / Repeat)
 │   ├── styles.css              # Графитовая тема, сетки, скроллбары и модальные окна
 │   └── types.ts                # TypeScript-интерфейсы моделей
 └── src-tauri/
@@ -128,7 +141,9 @@ audio-discovery-player/
         ├── commands.rs         # Tauri-команды для фронтенда
         ├── models.rs           # Общие структуры и payload событий
         ├── db.rs               # Схема SQLite, CRUD, кэш API и статистика
-        ├── audio.rs            # Изолированный аудиопоток на rodio
+        ├── audio.rs            # Изолированный аудиопоток (cpal + rodio, hot-swap)
+        ├── eq.rs               # Гибридный biquad-эквалайзер с Auto-Preamp
+        ├── lyrics.rs           # Локальные .lrc + LRCLIB API и кэширование
         ├── scanner.rs          # Сканирование папок, теги и кэширование обложек
         ├── cleaner.rs          # Очистка названий/артистов и Lucene-запросы
         ├── listenbrainz.rs     # Клиент ListenBrainz + MusicBrainz и скоринг рекомендаций
@@ -166,7 +181,7 @@ npm run tauri -- build
 
 После `npm run tauri -- build`:
 - Исполняемый файл: `src-tauri/target/release/sonora.exe`
-- Установщик Windows: `src-tauri/target/release/bundle/nsis/Sonora_0.1.0_x64-setup.exe`
+- Установщик Windows: `src-tauri/target/release/bundle/nsis/Sonora_0.2.0_x64-setup.exe`
 
 ---
 

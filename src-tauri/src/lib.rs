@@ -4,14 +4,18 @@ mod cleaner;
 mod commands;
 mod csv_import;
 mod db;
+mod eq;
 mod listenbrainz;
 mod logger;
+mod lyrics;
 mod models;
 mod scanner;
 
 use audio::AudioController;
 use db::Database;
+use eq::{EqShared, EqState};
 use listenbrainz::ListenBrainzClient;
+use lyrics::LyricsClient;
 use models::LibraryUpdatedPayload;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -25,7 +29,9 @@ const WATCHER_POLL_INTERVAL: Duration = Duration::from_secs(15);
 pub struct AppState {
     pub db: Arc<Database>,
     pub audio: AudioController,
+    pub eq: Arc<EqShared>,
     pub discovery: ListenBrainzClient,
+    pub lyrics: LyricsClient,
     pub covers_dir: PathBuf,
     pub log_path: PathBuf,
 }
@@ -164,15 +170,26 @@ pub fn run() {
                 &format!("БД: {} | Отслеживаемых папок: {}", db_path.to_string_lossy(), watched.len()),
             );
 
-            let audio = AudioController::spawn(app.handle().clone(), Arc::clone(&database));
+            let initial_eq = database
+                .get_setting("eq_state")
+                .ok()
+                .flatten()
+                .and_then(|raw| serde_json::from_str::<EqState>(&raw).ok())
+                .unwrap_or_else(EqState::default_flat);
+            let eq = Arc::new(EqShared::new(initial_eq));
+
+            let audio = AudioController::spawn(app.handle().clone(), Arc::clone(&database), Arc::clone(&eq));
             let discovery = ListenBrainzClient::new();
+            let lyrics = LyricsClient::new();
 
             spawn_folder_watcher(app.handle().clone(), Arc::clone(&database), covers_dir.clone());
 
             app.manage(AppState {
                 db: database,
                 audio,
+                eq,
                 discovery,
+                lyrics,
                 covers_dir,
                 log_path,
             });
@@ -206,6 +223,11 @@ pub fn run() {
             commands::save_ai_prompt_file,
             commands::import_ai_recommendations,
             commands::import_ai_recommendations_file,
+            commands::get_lyrics,
+            commands::import_lrc_file,
+            commands::get_eq_state,
+            commands::set_eq_state,
+            commands::reset_eq,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -15,7 +15,7 @@ const LB_LABS_BASE: &str = "https://labs.api.listenbrainz.org";
 const LB_ALGORITHM: &str =
     "session_based_days_9000_session_300_contribution_5_threshold_15_limit_50_skip_30";
 const USER_AGENT: &str =
-    "Sonora/0.1.0 ( https://github.com/bkmzgaming/sonora )";
+    "Sonora/0.2.0 ( https://github.com/bkmzgaming/sonora )";
 
 const CACHE_TTL_SECS: i64 = 7 * 24 * 60 * 60; // 7 days
 const MB_RATE_LIMIT: Duration = Duration::from_millis(1050); // strict gap between MusicBrainz calls
