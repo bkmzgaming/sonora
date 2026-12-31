@@ -19,6 +19,7 @@ use lyrics::LyricsClient;
 use models::LibraryUpdatedPayload;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
@@ -30,6 +31,7 @@ pub struct AppState {
     pub db: Arc<Database>,
     pub audio: AudioController,
     pub eq: Arc<EqShared>,
+    pub eq_persist_seq: Arc<AtomicU64>,
     pub discovery: ListenBrainzClient,
     pub lyrics: LyricsClient,
     pub covers_dir: PathBuf,
@@ -188,6 +190,7 @@ pub fn run() {
                 db: database,
                 audio,
                 eq,
+                eq_persist_seq: Arc::new(AtomicU64::new(0)),
                 discovery,
                 lyrics,
                 covers_dir,

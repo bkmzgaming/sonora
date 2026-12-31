@@ -1,7 +1,10 @@
 use regex::Regex;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::Path;
 use std::sync::OnceLock;
+
+const MAX_CSV_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CsvTrack {
@@ -248,8 +251,26 @@ pub fn parse_csv_str(content: &str, playlist_name: String) -> Result<CsvParseRes
 
 /// Reads and parses a CSV file from disk (supports Cyrillic Windows paths).
 pub fn parse_csv_file(path: &Path) -> Result<CsvParseResult, String> {
-    let content = fs::read_to_string(path)
+    let meta = fs::metadata(path)
+        .map_err(|e| format!("Не удалось открыть CSV-файл {}: {e}", path.to_string_lossy()))?;
+    if meta.len() > MAX_CSV_FILE_BYTES {
+        return Err("CSV-файл слишком большой (максимум 10 МБ)".to_string());
+    }
+    let file = File::open(path)
+        .map_err(|e| format!("Не удалось открыть CSV-файл {}: {e}", path.to_string_lossy()))?;
+    let mut buf = Vec::with_capacity(meta.len().min(MAX_CSV_FILE_BYTES) as usize);
+    file.take(MAX_CSV_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
         .map_err(|e| format!("Не удалось прочитать CSV-файл {}: {e}", path.to_string_lossy()))?;
+    if buf.len() as u64 > MAX_CSV_FILE_BYTES {
+        return Err("CSV-файл слишком большой (максимум 10 МБ)".to_string());
+    }
+    let content = String::from_utf8(buf).map_err(|e| {
+        format!(
+            "CSV-файл {} должен быть в кодировке UTF-8: {e}",
+            path.to_string_lossy()
+        )
+    })?;
     let playlist_name = derive_playlist_name(path);
     parse_csv_str(&content, playlist_name)
 }

@@ -8,10 +8,51 @@ use crate::models::{
 };
 use crate::scanner;
 use crate::AppState;
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const MAX_AI_IMPORT_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_PROMPT_SAVE_BYTES: usize = 2 * 1024 * 1024;
+const EQ_PERSIST_DEBOUNCE: Duration = Duration::from_millis(400);
+
+fn validate_prompt_save_path(path: &Path) -> Result<(), String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("md") | Some("txt") => Ok(()),
+        _ => Err("Промпт можно сохранять только в файлы .md или .txt".to_string()),
+    }
+}
+
+fn read_bounded_utf8_file(path: &Path, max_bytes: u64, label: &str) -> Result<String, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("Не удалось открыть {label}: {e}"))?;
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "{label} слишком большой (максимум {} МБ)",
+            (max_bytes / (1024 * 1024)).max(1)
+        ));
+    }
+
+    let file = File::open(path).map_err(|e| format!("Не удалось открыть {label}: {e}"))?;
+    let mut buf = Vec::with_capacity(meta.len().min(max_bytes) as usize);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Не удалось прочитать {label}: {e}"))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!(
+            "{label} слишком большой (максимум {} МБ)",
+            (max_bytes / (1024 * 1024)).max(1)
+        ));
+    }
+
+    String::from_utf8(buf).map_err(|e| format!("{label} должен быть в кодировке UTF-8: {e}"))
+}
 
 fn now_unix_secs() -> i64 {
     SystemTime::now()
@@ -302,9 +343,16 @@ pub fn export_ai_prompt(
 }
 
 #[tauri::command]
-pub fn save_ai_prompt_file(path: String, content: String) -> Result<(), String> {
+pub async fn save_ai_prompt_file(path: String, content: String) -> Result<(), String> {
     let target = PathBuf::from(&path);
-    fs::write(&target, content).map_err(|e| format!("Не удалось сохранить файл промпта: {e}"))
+    validate_prompt_save_path(&target)?;
+    if content.len() > MAX_PROMPT_SAVE_BYTES {
+        return Err("Размер промпта превышает допустимый лимит (2 МБ)".to_string());
+    }
+    tokio::task::spawn_blocking(move || fs::write(&target, content))
+        .await
+        .map_err(|e| format!("Ошибка потока сохранения промпта: {e}"))?
+        .map_err(|e| format!("Не удалось сохранить файл промпта: {e}"))
 }
 
 #[tauri::command]
@@ -343,10 +391,11 @@ pub async fn import_ai_recommendations_file(
     state: tauri::State<'_, AppState>,
 ) -> Result<RecommendationResult, String> {
     let file_path = PathBuf::from(&path);
-    let content = tokio::task::spawn_blocking(move || fs::read_to_string(&file_path))
-        .await
-        .map_err(|e| format!("Ошибка потока чтения файла: {e}"))?
-        .map_err(|e| format!("Не удалось прочитать файл: {e}"))?;
+    let content = tokio::task::spawn_blocking(move || {
+        read_bounded_utf8_file(&file_path, MAX_AI_IMPORT_FILE_BYTES, "JSON-файл")
+    })
+    .await
+    .map_err(|e| format!("Ошибка потока чтения файла: {e}"))??;
 
     let cleaned = content.trim_start_matches('\u{feff}');
     let result = ai_bridge::import_ai_recommendations_sync(
@@ -405,18 +454,75 @@ pub fn get_eq_state(state: tauri::State<'_, AppState>) -> EqState {
 }
 
 #[tauri::command]
-pub fn set_eq_state(
+pub async fn set_eq_state(
     eq_state: EqState,
     state: tauri::State<'_, AppState>,
 ) -> Result<EqState, String> {
     let applied = state.eq.set(eq_state);
-    persist_eq_state(&state.db, &applied)?;
+    let seq = state.eq_persist_seq.fetch_add(1, Ordering::AcqRel) + 1;
+    let persist_seq = Arc::clone(&state.eq_persist_seq);
+    let eq_shared = Arc::clone(&state.eq);
+    let db = Arc::clone(&state.db);
+
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(EQ_PERSIST_DEBOUNCE).await;
+        if persist_seq.load(Ordering::Acquire) != seq {
+            return;
+        }
+        let latest = eq_shared.get();
+        let res = tokio::task::spawn_blocking(move || persist_eq_state(&db, &latest)).await;
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => logger::log_warn("eq", &format!("Ошибка сохранения eq_state: {e}")),
+            Err(e) => logger::log_warn("eq", &format!("Ошибка потока сохранения eq_state: {e}")),
+        }
+    });
+
     Ok(applied)
 }
 
 #[tauri::command]
-pub fn reset_eq(state: tauri::State<'_, AppState>) -> Result<EqState, String> {
+pub async fn reset_eq(state: tauri::State<'_, AppState>) -> Result<EqState, String> {
     let applied = state.eq.reset();
-    persist_eq_state(&state.db, &applied)?;
+    state.eq_persist_seq.fetch_add(1, Ordering::AcqRel);
+    let to_save = applied.clone();
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || persist_eq_state(&db, &to_save))
+        .await
+        .map_err(|e| format!("Ошибка потока сохранения эквалайзера: {e}"))??;
     Ok(applied)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_prompt_save_path_allows_only_md_and_txt() {
+        assert!(validate_prompt_save_path(Path::new("prompt.md")).is_ok());
+        assert!(validate_prompt_save_path(Path::new("prompt.MD")).is_ok());
+        assert!(validate_prompt_save_path(Path::new("prompt.txt")).is_ok());
+        assert!(validate_prompt_save_path(Path::new("script.ps1")).is_err());
+        assert!(validate_prompt_save_path(Path::new("evil.exe")).is_err());
+        assert!(validate_prompt_save_path(Path::new("no_ext")).is_err());
+    }
+
+    #[test]
+    fn read_bounded_utf8_file_enforces_limit() {
+        let dir = std::env::temp_dir().join(format!("sonora_cmd_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let small = dir.join("ok.json");
+        let big = dir.join("big.json");
+        fs::write(&small, b"{\"ok\":true}").expect("write small");
+        fs::write(&big, vec![b'a'; 128]).expect("write big");
+
+        assert_eq!(
+            read_bounded_utf8_file(&small, 64, "JSON-файл").expect("read ok"),
+            "{\"ok\":true}"
+        );
+        assert!(read_bounded_utf8_file(&big, 64, "JSON-файл").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

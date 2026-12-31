@@ -196,7 +196,7 @@ pub fn try_split_by_known_artists(
         .filter(|a| !a.is_empty() && *a != UNKNOWN_ARTIST)
         .collect();
     // Match longest artist name first so multi-word artists win over substrings
-    artists.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()));
+    artists.sort_by_key(|a| std::cmp::Reverse(a.chars().count()));
 
     let title_lc = cleaned_title.to_lowercase();
 
@@ -333,7 +333,7 @@ pub fn build_relaxed_lucene_query(raw: &str) -> String {
     let cleaned = clean_title(raw).replace(',', " ");
     let words: Vec<String> = cleaned
         .split_whitespace()
-        .map(|w| escape_lucene(w))
+        .map(escape_lucene)
         .filter(|w| !w.is_empty())
         .collect();
     words.join(" ")

@@ -15,7 +15,7 @@ const LB_LABS_BASE: &str = "https://labs.api.listenbrainz.org";
 const LB_ALGORITHM: &str =
     "session_based_days_9000_session_300_contribution_5_threshold_15_limit_50_skip_30";
 const USER_AGENT: &str =
-    "Sonora/0.2.0 ( https://github.com/bkmzgaming/sonora )";
+    "Sonora/0.2.1 ( https://github.com/bkmzgaming/sonora )";
 
 const CACHE_TTL_SECS: i64 = 7 * 24 * 60 * 60; // 7 days
 const MB_RATE_LIMIT: Duration = Duration::from_millis(1050); // strict gap between MusicBrainz calls
@@ -519,7 +519,7 @@ struct MbArtistSearchResponse {
 }
 
 fn extract_sorted_mb_tags(mut tags: Vec<MbTag>) -> Vec<String> {
-    tags.sort_by(|a, b| b.count.cmp(&a.count));
+    tags.sort_by_key(|a| std::cmp::Reverse(a.count));
     tags.into_iter()
         .map(|t| t.name.trim().to_lowercase())
         .filter(|t| !t.is_empty())
@@ -761,7 +761,9 @@ impl ListenBrainzClient {
         }
 
         let url = format!("{MB_API_BASE}/{path}");
-        for attempt in 0..=MB_RETRY_DELAYS.len() {
+        let total_attempts = MB_RETRY_DELAYS.len() + 1;
+        for attempt in 0..total_attempts {
+            let next_delay = MB_RETRY_DELAYS.get(attempt).copied();
             Self::wait_rate_limit(&self.mb_last_request, MB_RATE_LIMIT).await;
             let resp_res = self
                 .http
@@ -774,27 +776,32 @@ impl ListenBrainzClient {
             *self.mb_last_request.lock().await = Some(Instant::now());
 
             match resp_res {
-                Ok(resp)
-                    if resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE
-                        && attempt < MB_RETRY_DELAYS.len() =>
-                {
-                    let retry_after_secs = resp
-                        .headers()
-                        .get(reqwest::header::RETRY_AFTER)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|s| s.trim().parse::<u64>().ok())
-                        .map(|s| Duration::from_secs(s.clamp(1, 6)));
-                    let delay = retry_after_secs.unwrap_or(MB_RETRY_DELAYS[attempt]);
-                    logger::log_info(
-                        "musicbrainz",
-                        &format!(
-                            "HTTP 503 for {cache_key}, retry #{} after {}ms",
-                            attempt + 1,
-                            delay.as_millis()
-                        ),
-                    );
-                    tokio::time::sleep(delay).await;
-                    continue;
+                Ok(resp) if resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE => {
+                    if let Some(fallback_delay) = next_delay {
+                        let retry_after_secs = resp
+                            .headers()
+                            .get(reqwest::header::RETRY_AFTER)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.trim().parse::<u64>().ok())
+                            .map(|s| Duration::from_secs(s.clamp(1, 6)));
+                        let delay = retry_after_secs.unwrap_or(fallback_delay);
+                        logger::log_info(
+                            "musicbrainz",
+                            &format!(
+                                "HTTP 503 for {cache_key}, retry #{} after {}ms",
+                                attempt + 1,
+                                delay.as_millis()
+                            ),
+                        );
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    let msg = format!("MusicBrainz вернул статус {}", resp.status());
+                    logger::log_warn("musicbrainz", &format!("{msg} ({cache_key})"));
+                    return match db.get_cached_api_response_stale(cache_key) {
+                        Ok(Some(stale)) => FetchOutcome::Stale(stale),
+                        _ => FetchOutcome::Unavailable(Some(msg)),
+                    };
                 }
                 Ok(resp) if resp.status().is_success() => match resp.text().await {
                     Ok(body) => {
@@ -822,8 +829,8 @@ impl ListenBrainzClient {
                 }
                 Err(e) => {
                     logger::log_warn("musicbrainz", &format!("Request error for {cache_key}: {e}"));
-                    if attempt < MB_RETRY_DELAYS.len() {
-                        tokio::time::sleep(MB_RETRY_DELAYS[attempt]).await;
+                    if let Some(delay) = next_delay {
+                        tokio::time::sleep(delay).await;
                         continue;
                     }
                     return match db.get_cached_api_response_stale(cache_key) {

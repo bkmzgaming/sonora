@@ -25,7 +25,7 @@ Local tracks play natively without blocking the UI, while music discovery suppor
 
 ## Installation
 
-Download the latest Windows installer from the [**Releases**](https://github.com/bkmzgaming/sonora/releases) page and run `Sonora_0.2.0_x64-setup.exe`. No Rust or Node.js installation is required.
+Download the latest Windows installer from the [**Releases**](https://github.com/bkmzgaming/sonora/releases) page and run `Sonora_0.2.1_x64-setup.exe`. No Rust or Node.js installation is required.
 
 *(Sonora uses the system **Microsoft Edge WebView2 Runtime**, which is pre-installed on most Windows 10/11 machines.)*
 
@@ -105,7 +105,7 @@ Download the latest Windows installer from the [**Releases**](https://github.com
 | Database | `rusqlite 0.32` (SQLite `bundled`, `WAL` mode) |
 | HTTP | `reqwest 0.12` (`rustls-tls`), `urlencoding` |
 | Frontend | Vite 6, TypeScript, vanilla HTML/CSS (graphite minimalist UI, no heavy frameworks) |
-| Windows packaging | NSIS installer (`Sonora_0.2.0_x64-setup.exe`) |
+| Windows packaging | NSIS installer (`Sonora_0.2.1_x64-setup.exe`) |
 
 ---
 
@@ -182,7 +182,7 @@ npm run tauri -- build
 
 Build outputs:
 - Executable: `src-tauri/target/release/sonora.exe`
-- Windows installer: `src-tauri/target/release/bundle/nsis/Sonora_0.2.0_x64-setup.exe`
+- Windows installer: `src-tauri/target/release/bundle/nsis/Sonora_0.2.1_x64-setup.exe`
 
 ---
 

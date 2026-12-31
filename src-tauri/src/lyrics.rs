@@ -4,14 +4,17 @@ use crate::logger;
 use crate::models::{LyricLine, Track, TrackLyrics};
 use regex::Regex;
 use serde::Deserialize;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const LRCLIB_GET_URL: &str = "https://lrclib.net/api/get";
 const LRCLIB_SEARCH_URL: &str = "https://lrclib.net/api/search";
-const LYRICS_USER_AGENT: &str = "Sonora/0.2.0 (https://github.com/bkmzgaming/sonora)";
+const LYRICS_USER_AGENT: &str = "Sonora/0.2.1 (https://github.com/bkmzgaming/sonora)";
+const MAX_LRC_FILE_BYTES: u64 = 1024 * 1024;
+const NOT_FOUND_CACHE_TTL_SECS: i64 = 24 * 60 * 60;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -56,53 +59,24 @@ impl LyricsClient {
         if force_refresh {
             let _ = db.delete_lyrics_cache(track_id);
         } else if let Ok(Some(cached)) = db.get_lyrics_cache(track_id) {
-            return Ok(cached_to_track_lyrics(cached));
+            if cached.source != "not_found" {
+                return Ok(cached_to_track_lyrics(cached));
+            }
+            // Check adjacent local `.lrc` before honoring the negative cache
+            if let Some(ref file_path) = track.file_path {
+                if let Some(local) = try_load_adjacent_lrc(db, track_id, file_path) {
+                    return Ok(local);
+                }
+            }
+            if is_negative_cache_fresh(cached.updated_at, now_unix_secs()) {
+                return Ok(empty_not_found(track_id));
+            }
         }
 
         // 1. Check adjacent local `.lrc` file in the same directory as the audio file
         if let Some(ref file_path) = track.file_path {
-            if let Some(lrc_path) = find_adjacent_lrc(Path::new(file_path)) {
-                if let Ok(raw) = read_text_lossy(&lrc_path) {
-                    let trimmed = raw.trim_start_matches('\u{feff}').trim();
-                    if !trimmed.is_empty() {
-                        let synced = parse_lrc(trimmed);
-                        let synced_raw = if synced.is_empty() {
-                            None
-                        } else {
-                            Some(trimmed.to_string())
-                        };
-                        let plain = if synced.is_empty() {
-                            Some(trimmed.to_string())
-                        } else {
-                            extract_plain_from_lrc(trimmed)
-                        };
-
-                        let _ = db.upsert_lyrics_cache(
-                            track_id,
-                            plain.as_deref(),
-                            synced_raw.as_deref(),
-                            "local_lrc",
-                            now_unix_secs(),
-                        );
-
-                        logger::log_info(
-                            "lyrics",
-                            &format!(
-                                "Загружен локальный .lrc для track_id={track_id} ({})",
-                                lrc_path.to_string_lossy()
-                            ),
-                        );
-
-                        return Ok(TrackLyrics {
-                            track_id,
-                            found: true,
-                            source: "local_lrc".to_string(),
-                            synced,
-                            plain,
-                            instrumental: false,
-                        });
-                    }
-                }
+            if let Some(local) = try_load_adjacent_lrc(db, track_id, file_path) {
+                return Ok(local);
             }
         }
 
@@ -436,8 +410,74 @@ pub fn find_adjacent_lrc(audio_path: &Path) -> Option<PathBuf> {
     }
 }
 
+fn is_negative_cache_fresh(updated_at: i64, now: i64) -> bool {
+    now.saturating_sub(updated_at) < NOT_FOUND_CACHE_TTL_SECS
+}
+
+fn try_load_adjacent_lrc(db: &Database, track_id: i64, file_path: &str) -> Option<TrackLyrics> {
+    let lrc_path = find_adjacent_lrc(Path::new(file_path))?;
+    let raw = read_text_lossy(&lrc_path).ok()?;
+    let trimmed = raw.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let synced = parse_lrc(trimmed);
+    let synced_raw = if synced.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    };
+    let plain = if synced.is_empty() {
+        Some(trimmed.to_string())
+    } else {
+        extract_plain_from_lrc(trimmed)
+    };
+
+    let _ = db.upsert_lyrics_cache(
+        track_id,
+        plain.as_deref(),
+        synced_raw.as_deref(),
+        "local_lrc",
+        now_unix_secs(),
+    );
+
+    logger::log_info(
+        "lyrics",
+        &format!(
+            "Загружен локальный .lrc для track_id={track_id} ({})",
+            lrc_path.to_string_lossy()
+        ),
+    );
+
+    Some(TrackLyrics {
+        track_id,
+        found: true,
+        source: "local_lrc".to_string(),
+        synced,
+        plain,
+        instrumental: false,
+    })
+}
+
 fn read_text_lossy(path: &Path) -> Result<String, std::io::Error> {
-    let bytes = fs::read(path)?;
+    let meta = fs::metadata(path)?;
+    if meta.len() > MAX_LRC_FILE_BYTES {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            "Файл текста превышает допустимый размер (1 МБ)",
+        ));
+    }
+    let file = File::open(path)?;
+    let mut bytes = Vec::with_capacity(meta.len().min(MAX_LRC_FILE_BYTES) as usize);
+    file.take(MAX_LRC_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_LRC_FILE_BYTES {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            "Файл текста превышает допустимый размер (1 МБ)",
+        ));
+    }
     match String::from_utf8(bytes) {
         Ok(s) => Ok(s),
         Err(e) => Ok(String::from_utf8_lossy(e.as_bytes()).into_owned()),
@@ -669,6 +709,60 @@ mod tests {
         assert_eq!(imported.synced[0].text, "Imported line");
         assert_eq!(imported.synced[0].time_ms, 2000);
 
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_local_lrc_overrides_not_found_cache_and_ttl_expires() {
+        assert!(is_negative_cache_fresh(1000, 1000 + NOT_FOUND_CACHE_TTL_SECS - 1));
+        assert!(!is_negative_cache_fresh(1000, 1000 + NOT_FOUND_CACHE_TTL_SECS));
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "sonora_lyrics_override_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).expect("create temp dir");
+
+        let audio_path = temp_dir.join("override.mp3");
+        let lrc_path = temp_dir.join("override.lrc");
+        fs::write(&audio_path, b"fake").expect("write audio");
+        fs::write(&lrc_path, "[00:05.00]Found locally\n").expect("write lrc");
+
+        let db = Database::open_in_memory().expect("open db");
+        db.upsert_local_tracks(&[ScannedTrack {
+            file_path: audio_path.to_string_lossy().into_owned(),
+            title: "Override".to_string(),
+            artist: "Artist".to_string(),
+            album: None,
+            duration_sec: Some(60),
+            cover_path: None,
+        }])
+        .expect("insert track");
+        let track_id = db.get_local_tracks().expect("list")[0].id;
+        db.upsert_lyrics_cache(track_id, None, None, "not_found", now_unix_secs())
+            .expect("cache not_found");
+
+        let loaded = try_load_adjacent_lrc(&db, track_id, &audio_path.to_string_lossy())
+            .expect("local lrc loaded");
+        assert!(loaded.found);
+        assert_eq!(loaded.source, "local_lrc");
+        assert_eq!(loaded.synced[0].text, "Found locally");
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_read_text_lossy_rejects_oversized_file() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "sonora_lyrics_size_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let big = temp_dir.join("big.lrc");
+        fs::write(&big, vec![b'x'; (MAX_LRC_FILE_BYTES as usize) + 1]).expect("write big");
+        assert!(read_text_lossy(&big).is_err());
         let _ = fs::remove_dir_all(&temp_dir);
     }
 }

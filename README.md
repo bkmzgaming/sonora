@@ -25,7 +25,7 @@
 
 ## Установка
 
-Готовую сборку для Windows можно скачать на странице [**Releases**](https://github.com/bkmzgaming/sonora/releases) — запустите `Sonora_0.2.0_x64-setup.exe`, установка Rust или Node.js не требуется.
+Готовую сборку для Windows можно скачать на странице [**Releases**](https://github.com/bkmzgaming/sonora/releases) — запустите `Sonora_0.2.1_x64-setup.exe`, установка Rust или Node.js не требуется.
 
 *(Для работы интерфейса используется системный **Microsoft Edge WebView2 Runtime**, который обычно уже предустановлен в Windows 10/11.)*
 
@@ -105,7 +105,7 @@
 | База данных | `rusqlite 0.32` (SQLite `bundled`, режим `WAL`) |
 | HTTP | `reqwest 0.12` (`rustls-tls`), `urlencoding` |
 | Frontend | Vite 6, TypeScript, HTML/CSS (минималистичная графитовая тема без тяжёлых UI-фреймворков) |
-| Сборка под Windows | NSIS installer (`Sonora_0.2.0_x64-setup.exe`) |
+| Сборка под Windows | NSIS installer (`Sonora_0.2.1_x64-setup.exe`) |
 
 ---
 
@@ -181,7 +181,7 @@ npm run tauri -- build
 
 После `npm run tauri -- build`:
 - Исполняемый файл: `src-tauri/target/release/sonora.exe`
-- Установщик Windows: `src-tauri/target/release/bundle/nsis/Sonora_0.2.0_x64-setup.exe`
+- Установщик Windows: `src-tauri/target/release/bundle/nsis/Sonora_0.2.1_x64-setup.exe`
 
 ---
 

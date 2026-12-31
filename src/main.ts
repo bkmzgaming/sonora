@@ -154,7 +154,65 @@ let lyricsRequestSeq = 0;
 let lyricsUserScrollUntil = 0;
 let lyricsProgrammaticScrollUntil = 0;
 const LYRICS_MANUAL_SCROLL_PAUSE_MS = 3000;
+const VOLUME_STORAGE_KEY = "sonora_volume";
 let eqSyncTimer: number | null = null;
+
+interface PlayerBarCache {
+  trackKey: string | null;
+  isPlaying: boolean | null;
+  lang: string | null;
+  volBucket: number | null;
+  volPct: number | null;
+  shuffle: boolean | null;
+  repeat: string | null;
+}
+
+const playerBarCache: PlayerBarCache = {
+  trackKey: null,
+  isPlaying: null,
+  lang: null,
+  volBucket: null,
+  volPct: null,
+  shuffle: null,
+  repeat: null,
+};
+
+function resetPlayerBarCache(): void {
+  playerBarCache.trackKey = null;
+  playerBarCache.isPlaying = null;
+  playerBarCache.lang = null;
+  playerBarCache.volBucket = null;
+  playerBarCache.volPct = null;
+  playerBarCache.shuffle = null;
+  playerBarCache.repeat = null;
+}
+
+function loadSavedVolume(): number | null {
+  try {
+    const raw = localStorage.getItem(VOLUME_STORAGE_KEY);
+    if (raw === null) return null;
+    const val = Number(raw);
+    if (!Number.isFinite(val)) return null;
+    return Math.max(0, Math.min(1, val));
+  } catch {
+    return null;
+  }
+}
+
+function saveVolume(vol: number): void {
+  try {
+    const clamped = Math.max(0, Math.min(1, vol));
+    localStorage.setItem(VOLUME_STORAGE_KEY, String(clamped));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function getVolumeBucket(volume: number): number {
+  if (volume <= 0.001) return 0;
+  if (volume < 0.5) return 1;
+  return 2;
+}
 const playbackQueue = new PlaybackQueue();
 let pendingRepeatTrackId: number | null = null;
 let pendingRepeatUntil = 0;
@@ -196,7 +254,8 @@ function escapeHtml(value: string): string {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 function formatDuration(sec: number | null): string {
@@ -250,6 +309,7 @@ function showNotice(
 function buildShell(): void {
   const root = document.getElementById("app");
   if (!root) return;
+  resetPlayerBarCache();
 
   root.innerHTML = `
     <div class="app-shell">
@@ -480,16 +540,24 @@ function buildShell(): void {
   volumeSlider.style.setProperty("--progress", "85%");
   const applyVolumeUi = (vol: number): void => {
     const pct = Math.round(vol * 100);
+    const bucket = getVolumeBucket(vol);
+    const lang = getLang();
     volumeSlider.value = String(vol);
     volumeSlider.style.setProperty("--progress", `${pct}%`);
     volumeSlider.title = t("player.volumeTooltip", { pct });
     if (volumeMuteBtn) {
-      volumeMuteBtn.innerHTML = renderVolumeIcon(vol);
-      volumeMuteBtn.title =
-        vol <= 0.001
-          ? t("player.unmuteTooltip")
-          : t("player.muteTooltip", { pct });
-      volumeMuteBtn.setAttribute("aria-label", t("player.volumeAria"));
+      if (playerBarCache.volBucket !== bucket) {
+        volumeMuteBtn.innerHTML = renderVolumeIcon(vol);
+        playerBarCache.volBucket = bucket;
+      }
+      if (playerBarCache.volPct !== pct || playerBarCache.lang !== lang) {
+        volumeMuteBtn.title =
+          vol <= 0.001
+            ? t("player.unmuteTooltip")
+            : t("player.muteTooltip", { pct });
+        volumeMuteBtn.setAttribute("aria-label", t("player.volumeAria"));
+        playerBarCache.volPct = pct;
+      }
     }
   };
   volumeSlider.addEventListener("input", () => {
@@ -498,6 +566,7 @@ function buildShell(): void {
     if (vol > 0.001) {
       state.lastNonZeroVolume = vol;
     }
+    saveVolume(vol);
     applyVolumeUi(vol);
     void setVolume(vol).catch((e) =>
       showNotice(t("notice.volumeError", { err: String(e) }), "error"),
@@ -514,6 +583,7 @@ function buildShell(): void {
     if (nextVol > 0.001) {
       state.lastNonZeroVolume = nextVol;
     }
+    saveVolume(nextVol);
     applyVolumeUi(nextVol);
     void setVolume(nextVol).catch((e) =>
       showNotice(t("notice.volumeError", { err: String(e) }), "error"),
@@ -1323,11 +1393,18 @@ function renderRecommendationsTab(): void {
 }
 
 function updatePlayerBar(): void {
+  const lang = getLang();
+  const langChanged = playerBarCache.lang !== lang;
   const track = getActiveTrack();
+  const coverUrl = track ? getCoverUrl(track.cover_path) : null;
+  const trackKey = track
+    ? `${track.id}|${track.title}|${track.artist}|${coverUrl ?? ""}|${lang}`
+    : `__none__|${lang}`;
+
   const infoEl = document.getElementById("player-track-info");
-  if (infoEl) {
+  if (infoEl && playerBarCache.trackKey !== trackKey) {
+    playerBarCache.trackKey = trackKey;
     if (track) {
-      const coverUrl = getCoverUrl(track.cover_path);
       const coverHtml = coverUrl
         ? `<img class="player-cover" src="${escapeHtml(coverUrl)}" alt="" />`
         : `<div class="player-cover-placeholder" aria-hidden="true">♪</div>`;
@@ -1350,8 +1427,14 @@ function updatePlayerBar(): void {
   }
 
   const playPauseBtn = document.getElementById("play-pause-btn");
-  if (playPauseBtn) {
-    playPauseBtn.innerHTML = state.player.is_playing ? ICON_PAUSE : ICON_PLAY;
+  if (
+    playPauseBtn &&
+    (playerBarCache.isPlaying !== state.player.is_playing || langChanged)
+  ) {
+    if (playerBarCache.isPlaying !== state.player.is_playing) {
+      playPauseBtn.innerHTML = state.player.is_playing ? ICON_PAUSE : ICON_PLAY;
+      playerBarCache.isPlaying = state.player.is_playing;
+    }
     const playLabel = state.player.is_playing ? t("player.pause") : t("player.play");
     playPauseBtn.title = playLabel;
     playPauseBtn.setAttribute("aria-label", playLabel);
@@ -1361,7 +1444,10 @@ function updatePlayerBar(): void {
   const pos = Math.min(Math.max(0, state.player.position_sec), dur || 0);
 
   const durEl = document.getElementById("player-dur");
-  if (durEl) durEl.textContent = formatDuration(dur);
+  if (durEl) {
+    const durText = formatDuration(dur);
+    if (durEl.textContent !== durText) durEl.textContent = durText;
+  }
 
   const seekSlider = document.getElementById("seek-slider") as HTMLInputElement | null;
   if (seekSlider && !state.isSeeking) {
@@ -1370,11 +1456,15 @@ function updatePlayerBar(): void {
     const pct = dur > 0 ? Math.min(100, Math.max(0, (pos / dur) * 100)) : 0;
     seekSlider.style.setProperty("--progress", `${pct}%`);
     const posEl = document.getElementById("player-pos");
-    if (posEl) posEl.textContent = formatDuration(pos);
+    if (posEl) {
+      const posText = formatDuration(pos);
+      if (posEl.textContent !== posText) posEl.textContent = posText;
+    }
   }
 
   const vol = state.player.volume;
   const volPct = Math.round(vol * 100);
+  const volBucket = getVolumeBucket(vol);
   if (vol > 0.001) {
     state.lastNonZeroVolume = vol;
   }
@@ -1382,36 +1472,52 @@ function updatePlayerBar(): void {
   if (volSlider && document.activeElement !== volSlider) {
     volSlider.value = String(vol);
     volSlider.style.setProperty("--progress", `${volPct}%`);
-    volSlider.title = t("player.volumeTooltip", { pct: volPct });
+    if (playerBarCache.volPct !== volPct || langChanged) {
+      volSlider.title = t("player.volumeTooltip", { pct: volPct });
+    }
   }
   const volMuteBtn = document.getElementById("volume-mute-btn") as HTMLButtonElement | null;
   if (volMuteBtn) {
-    volMuteBtn.innerHTML = renderVolumeIcon(vol);
-    volMuteBtn.title =
-      vol <= 0.001
-        ? t("player.unmuteTooltip")
-        : t("player.muteTooltip", { pct: volPct });
-    volMuteBtn.setAttribute("aria-label", t("player.volumeAria"));
+    if (playerBarCache.volBucket !== volBucket) {
+      volMuteBtn.innerHTML = renderVolumeIcon(vol);
+      playerBarCache.volBucket = volBucket;
+    }
+    if (playerBarCache.volPct !== volPct || langChanged) {
+      volMuteBtn.title =
+        vol <= 0.001
+          ? t("player.unmuteTooltip")
+          : t("player.muteTooltip", { pct: volPct });
+      volMuteBtn.setAttribute("aria-label", t("player.volumeAria"));
+      playerBarCache.volPct = volPct;
+    }
   }
 
   updatePlaybackModeButtons();
+  playerBarCache.lang = lang;
 }
 
 function updatePlaybackModeButtons(): void {
+  const lang = getLang();
+  const langChanged = playerBarCache.lang !== lang;
+
   const shuffleBtn = document.getElementById("shuffle-btn") as HTMLButtonElement | null;
-  if (shuffleBtn) {
+  if (shuffleBtn && (playerBarCache.shuffle !== playbackQueue.shuffle || langChanged)) {
     shuffleBtn.classList.toggle("is-active", playbackQueue.shuffle);
     const label = t("player.shuffle");
     shuffleBtn.title = label;
     shuffleBtn.setAttribute("aria-label", label);
     shuffleBtn.setAttribute("aria-pressed", String(playbackQueue.shuffle));
+    playerBarCache.shuffle = playbackQueue.shuffle;
   }
 
   const repeatBtn = document.getElementById("repeat-btn") as HTMLButtonElement | null;
-  if (repeatBtn) {
+  if (repeatBtn && (playerBarCache.repeat !== playbackQueue.repeat || langChanged)) {
     const mode = playbackQueue.repeat;
+    if (playerBarCache.repeat !== mode) {
+      repeatBtn.innerHTML = mode === "one" ? ICON_REPEAT_ONE : ICON_REPEAT;
+      playerBarCache.repeat = mode;
+    }
     repeatBtn.classList.toggle("is-active", mode !== "off");
-    repeatBtn.innerHTML = mode === "one" ? ICON_REPEAT_ONE : ICON_REPEAT;
     const label =
       mode === "one"
         ? t("player.repeatOne")
@@ -2010,6 +2116,18 @@ async function init(): Promise<void> {
     state.playlists = playlists;
     state.recommendations = recs;
     state.player = playerState;
+    const savedVolume = loadSavedVolume();
+    if (savedVolume !== null) {
+      state.player.volume = savedVolume;
+      if (savedVolume > 0.001) {
+        state.lastNonZeroVolume = savedVolume;
+      }
+      if (Math.abs(savedVolume - playerState.volume) > 0.005) {
+        void setVolume(savedVolume).catch(() => {
+          // Ignore transient startup volume error
+        });
+      }
+    }
     state.eqState = eqState;
     if (playlists.length > 0) {
       state.selectedPlaylistId = playlists[0].id;
@@ -2365,15 +2483,21 @@ function renderEqPopover(): void {
       } else if (field === "filter_type" && el instanceof HTMLSelectElement) {
         band.filter_type = el.value as EqFilterType;
       } else if (field === "freq" && el instanceof HTMLInputElement) {
-        const v = Number(el.value);
+        const raw = el.value.trim();
+        if (raw === "" || raw === "-" || raw === "." || raw === "-.") return;
+        const v = Number(raw);
         if (!Number.isFinite(v)) return;
         band.freq = Math.max(20, Math.min(20000, v));
       } else if (field === "gain_db" && el instanceof HTMLInputElement) {
-        const v = Number(el.value);
+        const raw = el.value.trim();
+        if (raw === "" || raw === "-" || raw === "." || raw === "-.") return;
+        const v = Number(raw);
         if (!Number.isFinite(v)) return;
         band.gain_db = Math.max(-12, Math.min(12, v));
       } else if (field === "q" && el instanceof HTMLInputElement) {
-        const v = Number(el.value);
+        const raw = el.value.trim();
+        if (raw === "" || raw === "-" || raw === "." || raw === "-.") return;
+        const v = Number(raw);
         if (!Number.isFinite(v)) return;
         band.q = Math.max(0.3, Math.min(10, v));
       }
@@ -2384,6 +2508,23 @@ function renderEqPopover(): void {
       updateEqPreampReadoutDom();
       pushEqStateThrottled();
     });
+
+    if (el instanceof HTMLInputElement && el.classList.contains("eq-param-num")) {
+      el.addEventListener("blur", () => {
+        if (!state.eqState) return;
+        const idx = Number(el.dataset.eqIdx);
+        const field = el.dataset.eqField;
+        const band = state.eqState.bands[idx];
+        if (!band || !field) return;
+        if (field === "freq") {
+          el.value = String(Math.round(band.freq));
+        } else if (field === "gain_db") {
+          el.value = String(band.gain_db);
+        } else if (field === "q") {
+          el.value = String(Number(band.q.toFixed(2)));
+        }
+      });
+    }
   });
 
   host.querySelectorAll<HTMLButtonElement>("[data-eq-remove]").forEach((btn) => {

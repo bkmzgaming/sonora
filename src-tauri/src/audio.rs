@@ -481,14 +481,18 @@ fn create_sink_with_retry(
     Ok(stream.create_sink())
 }
 
+enum RestoreError {
+    File(String),
+}
+
 fn restore_track_on_new_output(
     stream: &CustomOutputStream,
     track: &ActiveTrack,
     resume: PendingResume,
     volume: f32,
     eq: &Arc<EqShared>,
-) -> Result<Sink, String> {
-    let source = open_decoded_source(&track.path)?;
+) -> Result<Sink, RestoreError> {
+    let source = open_decoded_source(&track.path).map_err(RestoreError::File)?;
     let new_sink = stream.create_sink();
     let eq_source = EqualizerSource::new(source, Arc::clone(eq));
 
@@ -528,7 +532,7 @@ fn check_and_hotswap_device(
     app: &AppHandle,
     output: &mut Option<CustomOutputStream>,
     sink: &mut Option<Sink>,
-    active: &Option<ActiveTrack>,
+    active: &mut Option<ActiveTrack>,
     pending_resume: &mut Option<PendingResume>,
     current_device_name: &mut Option<String>,
     volume: f32,
@@ -577,7 +581,7 @@ fn check_and_hotswap_device(
                 *current_device_name = new_stream.device_name.clone();
                 *output = Some(new_stream);
                 if let (Some(track), Some(resume), Some(stream)) =
-                    (active, *pending_resume, output.as_ref())
+                    (active.as_ref(), *pending_resume, output.as_ref())
                 {
                     match restore_track_on_new_output(stream, track, resume, volume, eq) {
                         Ok(new_sink) => {
@@ -594,13 +598,11 @@ fn check_and_hotswap_device(
                                 ),
                             );
                         }
-                        Err(e) => {
-                            logger::log_warn(
-                                "audio",
-                                &format!("Не удалось восстановить трек на новом устройстве: {e}"),
-                            );
-                            *output = None;
-                            *current_device_name = None;
+                        Err(RestoreError::File(msg)) => {
+                            // Device is healthy — clear track state so we don't loop every 500ms on a missing/corrupt file
+                            *pending_resume = None;
+                            *active = None;
+                            emit_error(app, msg);
                         }
                     }
                 }
@@ -616,9 +618,7 @@ fn check_and_hotswap_device(
         }
     }
 
-    if active.is_some() {
-        emit_state(app, active, sink, pending_resume, volume);
-    }
+    emit_state(app, active, sink, pending_resume, volume);
 }
 
 fn record_play_and_emit(app: &AppHandle, db: &Database, track_id: i64) {
@@ -685,7 +685,7 @@ fn run_audio_loop(
                 &app,
                 &mut output,
                 &mut sink,
-                &active,
+                &mut active,
                 &mut pending_resume,
                 &mut current_device_name,
                 volume,
@@ -820,7 +820,7 @@ fn run_audio_loop(
                         &app,
                         &mut output,
                         &mut sink,
-                        &active,
+                        &mut active,
                         &mut pending_resume,
                         &mut current_device_name,
                         volume,
@@ -884,7 +884,15 @@ mod tests {
 
     #[test]
     fn audio_buffer_is_at_least_64kb() {
-        assert!(AUDIO_READ_BUFFER_BYTES >= 64 * 1024);
+        const {
+            assert!(AUDIO_READ_BUFFER_BYTES >= 64 * 1024);
+        }
+    }
+
+    #[test]
+    fn open_decoded_source_returns_error_for_missing_file() {
+        let missing = std::env::temp_dir().join("sonora_definitely_missing_audio_12345.mp3");
+        assert!(open_decoded_source(&missing).is_err());
     }
 
     #[test]

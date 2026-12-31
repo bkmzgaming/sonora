@@ -214,7 +214,6 @@ const RU = {
   "eq.typeHighShelf": "High Shelf",
   "eq.addBand": "+ Добавить полосу",
   "eq.removeBand": "Удалить полосу",
-  "eq.maxBandsHint": "Максимум 16 полос",
   "eq.enabledTooltip":
     "Включить или выключить обработку звука (в выключенном состоянии 0% нагрузки на ЦП)",
   "eq.modeSimpleTooltip":
@@ -452,7 +451,6 @@ const EN: Record<TranslationKey, string> = {
   "eq.typeHighShelf": "High Shelf",
   "eq.addBand": "+ Add band",
   "eq.removeBand": "Remove band",
-  "eq.maxBandsHint": "Maximum 16 bands",
   "eq.enabledTooltip":
     "Enable or bypass audio processing (0% CPU when off)",
   "eq.modeSimpleTooltip":
